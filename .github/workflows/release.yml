@@ -15,6 +15,7 @@ env:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -43,10 +44,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Build release binaries
+      - name: Build release binaries (Linux)
+        if: runner.os == 'Linux'
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=/home/runner=/build --remap-path-prefix=/home/runner/.cargo=/cargo"
         run: cargo build --release --locked --target ${{ matrix.target }} --bins
+
+      - name: Build release binaries (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=C:\\Users\\runneradmin\\.cargo=/cargo"
+        run: cargo build --release --target ${{ matrix.target }} --bins
 
       - name: Package Linux artifacts
         if: runner.os == 'Linux'
