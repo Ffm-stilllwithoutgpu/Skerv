@@ -45,11 +45,6 @@ jobs:
           git checkout "${GITHUB_SHA}"
 
       - name: Security audit (RustSec)
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ignore: |
-            RUSTSEC-2025-0141
-            RUSTSEC-2026-0543
-            RUSTSEC-2024-0388
-            RUSTSEC-2024-0436
+        run: |
+          curl -sL https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz | tar -xz
+          ./cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit audit -f Cargo.lock
