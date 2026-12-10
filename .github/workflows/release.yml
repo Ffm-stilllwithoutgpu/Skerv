@@ -14,19 +14,7 @@ env:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: skerv-linux-x86_64.tar.gz
-            is_windows: false
-          - os: ubuntu-latest
-            target: x86_64-pc-windows-gnu
-            archive: skerv-windows-x86_64.zip
-            is_windows: true
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout source (SHA-256 compatible)
         env:
@@ -36,59 +24,32 @@ jobs:
           git fetch --depth 1 origin "${GITHUB_SHA}"
           git checkout "${GITHUB_SHA}"
 
-      - name: Install native build dependencies (Linux)
-        if: ${{ !matrix.is_windows }}
+      - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake g++
-
-      - name: Install cross-compile dependencies (Windows via MinGW-w64)
-        if: ${{ matrix.is_windows }}
-        run: sudo apt-get update && sudo apt-get install -y cmake gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 zip
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-unknown-linux-gnu
 
-      - name: Build release binaries (Linux)
-        if: ${{ !matrix.is_windows }}
+      - name: Build release binaries (Linux x86_64)
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=/home/runner=/build --remap-path-prefix=/home/runner/.cargo=/cargo"
-        run: cargo build --release --locked --target ${{ matrix.target }} --bins
-
-      - name: Build release binaries (Windows cross-compile)
-        if: ${{ matrix.is_windows }}
-        env:
-          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
-          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
-          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
-          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=/home/runner=/build --remap-path-prefix=/home/runner/.cargo=/cargo"
-        run: cargo build --release --target ${{ matrix.target }} --bins
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
 
       - name: Package Linux artifacts
-        if: ${{ !matrix.is_windows }}
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/skrvd dist/
-          cp target/${{ matrix.target }}/release/skrv-miner dist/
-          cp target/${{ matrix.target }}/release/skrv-cli dist/
-          tar -czf ${{ matrix.archive }} -C dist .
-          sha256sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-
-      - name: Package Windows artifacts
-        if: ${{ matrix.is_windows }}
-        run: |
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/skrvd.exe dist/
-          cp target/${{ matrix.target }}/release/skrv-miner.exe dist/
-          cp target/${{ matrix.target }}/release/skrv-cli.exe dist/
-          (cd dist && zip -r ../${{ matrix.archive }} .)
-          sha256sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
+          cp target/x86_64-unknown-linux-gnu/release/skrvd dist/
+          cp target/x86_64-unknown-linux-gnu/release/skrv-miner dist/
+          cp target/x86_64-unknown-linux-gnu/release/skrv-cli dist/
+          tar -czf skerv-linux-x86_64.tar.gz -C dist .
+          sha256sum skerv-linux-x86_64.tar.gz > skerv-linux-x86_64.tar.gz.sha256
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.target }}
+          name: x86_64-unknown-linux-gnu
           path: |
-            ${{ matrix.archive }}
-            ${{ matrix.archive }}.sha256
+            skerv-linux-x86_64.tar.gz
+            skerv-linux-x86_64.tar.gz.sha256
