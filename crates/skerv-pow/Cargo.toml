@@ -1,0 +1,11 @@
+[package]
+name = "skerv-pow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+skerv-core.workspace = true
+blake3.workspace = true
+randomx-rs.workspace = true
+thiserror.workspace = true

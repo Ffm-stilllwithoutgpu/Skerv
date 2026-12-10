@@ -1,0 +1,24 @@
+[package]
+name = "skerv-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+skerv-core.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+ml-kem.workspace = true
+hqc-kem.workspace = true
+aes-gcm-siv.workspace = true
+chacha20poly1305.workspace = true
+miden-vm.workspace = true
+miden-core-lib.workspace = true
+miden-crypto.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+bincode.workspace = true
+hex.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.pdb
+*.db
+*.redb
+peers.dat
+wallet.dat
+.DS_Store

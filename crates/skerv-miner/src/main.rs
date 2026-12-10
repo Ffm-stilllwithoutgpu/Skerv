@@ -1,0 +1,294 @@
+//! `skrv-miner` — Production CPU-Only RandomX Miner for Skerv (SKRV).
+//!
+//! Features:
+//! - Upstream C++ RandomX (`Fast` 2.1 GiB dataset mode by default; `--light` 256 MiB option).
+//! - Cryptographically randomized starting nonces (prevents duplicate work across miners).
+//! - Authenticated RPC (`--rpc-cookie` / `--rpc-token` / `SKERV_RPC_TOKEN`) AND
+//!   zero-TCP Unix Domain Socket support (`--rpc-unix`).
+//! - Live template watcher: aborts stale work within 3 seconds whenever a new tip arrives,
+//!   new transactions enter the mempool, or 30 seconds elapse (keeping ASERT/MTP timestamps fresh).
+
+use clap::Parser;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use serde::Deserialize;
+use skerv_core::{Block, Hash};
+use skerv_pow::{PowMode, RandomXEngine};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+const MAX_TEMPLATE_AGE_SECS: u64 = 30;
+
+#[derive(Parser, Debug)]
+#[command(name = "skrv-miner", about = "Skerv (SKRV) CPU Proof-of-Work miner")]
+struct Args {
+    /// Local skrvd RPC URL (default 127.0.0.1; ignored when --rpc-unix is set).
+    #[arg(long, default_value = "http://127.0.0.1:19472")]
+    rpc: String,
+
+    /// Optional Unix Domain Socket path for zero-TCP local RPC.
+    #[arg(long)]
+    rpc_unix: Option<PathBuf>,
+
+    /// Path to skrvd's `.rpc_cookie` authentication file.
+    #[arg(long, default_value = "./skerv-data/.rpc_cookie")]
+    rpc_cookie: PathBuf,
+
+    /// Explicit RPC bearer token (overrides `--rpc-cookie`; or set SKERV_RPC_TOKEN env var).
+    #[arg(long, env = "SKERV_RPC_TOKEN")]
+    rpc_token: Option<String>,
+
+    /// Miner NIST Level 5 stealth receiving address (`skrv1...`).
+    #[arg(long)]
+    address: String,
+
+    /// Number of CPU mining threads.
+    #[arg(long, default_value_t = 2)]
+    threads: usize,
+
+    /// Use RandomX Light mode (~256 MiB RAM) instead of Fast mode (~2.1 GiB RAM).
+    #[arg(long, default_value_t = false)]
+    light: bool,
+
+    /// Optional maximum number of blocks to mine before exiting (0 = infinite).
+    #[arg(long, default_value_t = 0)]
+    max_blocks: u64,
+}
+
+#[derive(Deserialize)]
+struct TemplateResponse {
+    block: Block,
+    seed_key_hex: String,
+}
+
+#[derive(Deserialize)]
+struct StatusPoll {
+    tip_hash: String,
+    mempool_size: usize,
+}
+
+fn random_nonce_offset() -> u64 {
+    let mut buf = [0u8; 8];
+    let _ = getrandom::fill(&mut buf);
+    u64::from_le_bytes(buf)
+}
+
+fn load_rpc_token(args: &Args) -> anyhow::Result<String> {
+    if let Some(ref t) = args.rpc_token {
+        return Ok(t.trim().to_string());
+    }
+    let raw = std::fs::read_to_string(&args.rpc_cookie).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read RPC cookie at {} ({e}); pass --rpc-cookie or --rpc-token",
+            args.rpc_cookie.display()
+        )
+    })?;
+    Ok(raw.trim().to_string())
+}
+
+fn build_rpc_client(args: &Args, token: &str) -> anyhow::Result<(reqwest::Client, String)> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    let mut builder = reqwest::Client::builder()
+        .default_headers(headers)
+        .timeout(Duration::from_secs(10));
+
+    let base_url = if let Some(ref sock) = args.rpc_unix {
+        #[cfg(unix)]
+        {
+            builder = builder.unix_socket(sock.clone());
+            "http://localhost".to_string()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock;
+            anyhow::bail!("--rpc-unix is only supported on Unix systems");
+        }
+    } else {
+        args.rpc.trim_end_matches('/').to_string()
+    };
+
+    Ok((builder.build()?, base_url))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let token = load_rpc_token(&args)?;
+    let (client, rpc_base) = build_rpc_client(&args, &token)?;
+    let pow_mode = if args.light {
+        PowMode::Light
+    } else {
+        PowMode::Fast
+    };
+    let engine = Arc::new(RandomXEngine::new(pow_mode));
+    let mut mined_blocks = 0u64;
+
+    info!(
+        rpc = %rpc_base,
+        unix_socket = ?args.rpc_unix,
+        threads = args.threads,
+        mode = ?pow_mode,
+        "Starting authenticated Skerv RandomX CPU miner"
+    );
+
+    loop {
+        if args.max_blocks > 0 && mined_blocks >= args.max_blocks {
+            info!("Reached max_blocks ({}), exiting", args.max_blocks);
+            break;
+        }
+
+        let resp = match client
+            .post(format!("{rpc_base}/get_block_template"))
+            .json(&serde_json::json!({ "miner_address": args.address }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json::<TemplateResponse>().await?,
+            Ok(r) => {
+                warn!("Template request failed ({}), retrying...", r.status());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            Err(e) => {
+                warn!("RPC unreachable ({e}), retrying...");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        let template = resp.block;
+        let seed_key = Hash::from_hex(&resp.seed_key_hex)?;
+        let height = template.header.height;
+        let prev_hash_hex = template.header.prev_hash.to_hex();
+        let template_txs = template.transactions.len();
+        let target = template.header.target;
+        engine.ensure_seed(seed_key);
+
+        info!(
+            height,
+            txs = template_txs,
+            target = format!("{target:032x}"),
+            "Mining block template"
+        );
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let hashes = Arc::new(AtomicU64::new(0));
+        let start = Instant::now();
+        let base_nonce = random_nonce_offset();
+
+        // Background watcher aborts stale mining immediately if:
+        // 1. A new chain tip arrives from the network, OR
+        // 2. More transactions enter the mempool than are in the current template, OR
+        // 3. 30 seconds elapse (keeps block timestamp fresh for ASERT & MTP-11).
+        let watcher_stop = Arc::clone(&stop_flag);
+        let watcher_client = client.clone();
+        let watcher_rpc = rpc_base.clone();
+        let watcher_prev = prev_hash_hex.clone();
+        let watcher = tokio::spawn(async move {
+            let template_created = Instant::now();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            ticker.tick().await;
+            while !watcher_stop.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                if watcher_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if template_created.elapsed() >= Duration::from_secs(MAX_TEMPLATE_AGE_SECS) {
+                    info!("Refreshing block template to keep timestamp fresh");
+                    watcher_stop.store(true, Ordering::SeqCst);
+                    break;
+                }
+                if let Ok(r) = watcher_client
+                    .get(format!("{watcher_rpc}/status"))
+                    .send()
+                    .await
+                {
+                    if let Ok(st) = r.json::<StatusPoll>().await {
+                        if st.tip_hash != watcher_prev || st.mempool_size > template_txs {
+                            info!("Chain tip or mempool updated; refreshing block template");
+                            watcher_stop.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut handles = Vec::new();
+        let num_threads = args.threads.max(1);
+        for tid in 0..num_threads {
+            let mut blk = template.clone();
+            let eng = Arc::clone(&engine);
+            let flag = Arc::clone(&stop_flag);
+            let hash_counter = Arc::clone(&hashes);
+            let step = num_threads as u64;
+            let start_nonce = base_nonce.wrapping_add(tid as u64);
+
+            handles.push(tokio::task::spawn_blocking(move || {
+                let worker = eng.create_worker(seed_key);
+                let mut nonce = start_nonce;
+                while !flag.load(Ordering::Relaxed) {
+                    blk.header.nonce = nonce;
+                    let h = worker.hash_header(&blk.header);
+                    hash_counter.fetch_add(1, Ordering::Relaxed);
+                    if h.top_u128() <= target {
+                        flag.store(true, Ordering::SeqCst);
+                        return Some(blk);
+                    }
+                    nonce = nonce.wrapping_add(step);
+                }
+                None
+            }));
+        }
+
+        let mut solved: Option<Block> = None;
+        for h in handles {
+            if let Ok(Some(blk)) = h.await {
+                solved = Some(blk);
+            }
+        }
+        stop_flag.store(true, Ordering::SeqCst);
+        watcher.abort();
+
+        if let Some(blk) = solved {
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            let total_hashes = hashes.load(Ordering::Relaxed);
+            let hps = (total_hashes as f64) / elapsed;
+            info!(
+                height,
+                nonce = blk.header.nonce,
+                hashrate_hps = format!("{hps:.1}"),
+                "Found valid PoW solution, submitting block"
+            );
+
+            let submit = client
+                .post(format!("{rpc_base}/submit_block"))
+                .json(&blk)
+                .send()
+                .await?;
+            if submit.status().is_success() {
+                mined_blocks += 1;
+                info!(height, total_mined = mined_blocks, "Block accepted by node");
+            } else {
+                warn!("Block rejected: {}", submit.text().await.unwrap_or_default());
+            }
+        }
+    }
+
+    Ok(())
+}

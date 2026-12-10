@@ -1,0 +1,9 @@
+# Deterministic, zero-leak build configuration.
+# Strips local filesystem paths from binaries and panic metadata.
+[build]
+rustflags = [
+    "--remap-path-prefix=/home=/src",
+    "--remap-path-prefix=/Users=/src",
+    "--remap-path-prefix=/root=/src",
+    "-C", "force-frame-pointers=no",
+]

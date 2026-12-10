@@ -1,0 +1,84 @@
+//! Immutable Skerv (SKRV) protocol constants.
+
+/// Official currency name.
+pub const CURRENCY_NAME: &str = "Skerv";
+/// Official ticker symbol.
+pub const CURRENCY_TICKER: &str = "SKRV";
+
+/// Atomic units per 1 SKRV (10^8, 8 decimal places).
+pub const ATOMIC_UNITS_PER_SKRV: u64 = 100_000_000;
+
+/// Network magic bytes.
+pub const MAINNET_MAGIC: [u8; 4] = [0x53, 0x4B, 0x52, 0x56]; // "SKRV"
+pub const TESTNET_MAGIC: [u8; 4] = [0x53, 0x4B, 0x56, 0x54]; // "SKVT"
+
+/// Default network ports.
+pub const DEFAULT_P2P_PORT: u16 = 19471;
+pub const DEFAULT_RPC_PORT: u16 = 19472;
+pub const TESTNET_P2P_PORT: u16 = 29471;
+pub const TESTNET_RPC_PORT: u16 = 29472;
+
+/// Monetary schedule constants (strict u64 integer halving).
+pub const INITIAL_BLOCK_SUBSIDY: u64 = 10 * ATOMIC_UNITS_PER_SKRV; // 1,000,000,000 atomic units
+pub const HALVING_INTERVAL: u64 = 1_050_000; // ~3.99 years at 120s blocks
+pub const EXACT_MAX_SUPPLY: u64 = 2_099_999_986_350_000; // 20,999,999.86350000 SKRV
+pub const ACTIVE_EMISSION_ERAS: u64 = 30;
+
+/// Uniform dynamic fee constants.
+pub const FEE_FLOOR: u64 = 50_000; // 0.0005 SKRV
+pub const TARGET_BLOCK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
+pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+pub const FEE_SMOOTHING_WINDOW: usize = 100; // 100-slot FIFO ring buffer
+
+/// Transaction shape & maturity rules.
+pub const TX_INPUT_COUNT: usize = 2;
+pub const TX_OUTPUT_COUNT: usize = 2;
+pub const TRANSFER_MATURITY: u64 = 10; // 10 confirmations (~20 min)
+pub const COINBASE_MATURITY: u64 = 60; // 60 confirmations (~2 hours)
+
+/// Mutator Set & Mempool anchor window.
+pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 64; // Last 64 blocks (~2 hours)
+pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices per removal record
+
+/// Consensus & ASERT difficulty parameters.
+pub const TARGET_BLOCK_TIME_SECS: i64 = 120; // 2 minutes
+pub const ASERT_HALF_LIFE_SECS: i64 = 43_200; // 12 hours (360 blocks)
+pub const MTP_WINDOW: usize = 11; // Median Time Past over last 11 blocks
+pub const MAX_FUTURE_BLOCK_TIME_SECS: i64 = 900; // 15 minutes future cap
+
+/// RandomX PoW epoch parameters.
+pub const RANDOMX_DOMAIN_MAINNET: &[u8] = b"SKERV_MAINNET_RANDOMX_V1";
+pub const RANDOMX_DOMAIN_TESTNET: &[u8] = b"SKERV_TESTNET_RANDOMX_V1";
+pub const RANDOMX_EPOCH_BLOCKS: u64 = 2_048;
+pub const RANDOMX_EPOCH_LAG: u64 = 64;
+
+/// Pruning retention window for pruned nodes.
+pub const PRUNED_RETAIN_BLOCKS: u64 = 2_048;
+
+/// Maximum serialized size of a single ZK-STARK proof (512 KiB anti-bloat cap for full Miden FRI proof).
+pub const MAX_STARK_PROOF_SIZE: usize = 524_288;
+/// Maximum byte length of coinbase `extra_data` (anti-bloat cap).
+pub const MAX_COINBASE_EXTRA_DATA: usize = 128;
+/// Maximum number of transactions held in the node mempool (anti-OOM cap).
+pub const MAX_MEMPOOL_TXS: usize = 4_096;
+/// Maximum allowed wire message size for bincode deserialization (anti-deserialization-bomb cap).
+pub const MAX_WIRE_MESSAGE_SIZE: usize = MAX_BLOCK_SIZE + 65_536;
+/// Default maximum automatic reorg depth (rolling finality protection against secret 51% deep forks).
+pub const DEFAULT_MAX_REORG_DEPTH: u64 = 100;
+
+/// Strict RPC anti-DoS query limits.
+pub const MAX_RPC_ARCHIVAL_RANGE: u64 = 1_000;
+pub const MAX_RPC_NULLIFIER_BATCH: usize = 4_096;
+
+/// Strict P2P connection and peer misbehavior banning bounds (Bitcoin Core / Monero hardening).
+pub const MAX_OUTBOUND_PEERS: usize = 16;
+pub const MAX_INBOUND_PEERS: usize = 64;
+pub const MAX_INBOUND_PER_SLASH16: usize = 2;
+pub const PEER_BAN_THRESHOLD: u32 = 100;
+pub const PEER_BAN_DURATION_SECS: u64 = 86_400; // 24 hours
+
+/// Target bounds for 256-bit difficulty targets (represented as u128 upper bits for ASERT).
+/// Mainnet initial target is moderately hard; Testnet target is very easy for fast testing.
+pub const MAINNET_MAX_TARGET: u128 = 0x0000_0000_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+pub const TESTNET_MAX_TARGET: u128 = 0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+pub const MIN_TARGET: u128 = 1;

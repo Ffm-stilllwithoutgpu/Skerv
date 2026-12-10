@@ -1,0 +1,27 @@
+[package]
+name = "skerv-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "skrvd"
+path = "src/main.rs"
+
+[dependencies]
+skerv-core.workspace = true
+skerv-crypto.workspace = true
+skerv-pow.workspace = true
+skerv-storage.workspace = true
+skerv-net.workspace = true
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true

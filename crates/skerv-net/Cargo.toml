@@ -1,0 +1,26 @@
+[package]
+name = "skerv-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+skerv-core.workspace = true
+blake3.workspace = true
+sha3.workspace = true
+ml-kem.workspace = true
+hqc-kem.workspace = true
+aes-gcm-siv.workspace = true
+chacha20poly1305.workspace = true
+getrandom.workspace = true
+zeroize.workspace = true
+libp2p.workspace = true
+tokio.workspace = true
+tokio-socks.workspace = true
+futures.workspace = true
+serde.workspace = true
+bincode.workspace = true
+hex.workspace = true
+rand.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
