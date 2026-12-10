@@ -122,6 +122,13 @@ impl Network {
         }
     }
 
+    pub fn initial_target(self) -> u128 {
+        match self {
+            Network::Mainnet => crate::constants::MAINNET_INITIAL_TARGET,
+            Network::Testnet => crate::constants::TESTNET_INITIAL_TARGET,
+        }
+    }
+
     pub fn max_target(self) -> u128 {
         match self {
             Network::Mainnet => crate::constants::MAINNET_MAX_TARGET,

@@ -42,7 +42,7 @@ pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices p
 
 /// Consensus & ASERT difficulty parameters.
 pub const TARGET_BLOCK_TIME_SECS: i64 = 120; // 2 minutes
-pub const ASERT_HALF_LIFE_SECS: i64 = 43_200; // 12 hours (360 blocks)
+pub const ASERT_HALF_LIFE_SECS: i64 = 3_600; // 1 hour (30 blocks) for responsive difficulty adjustment
 pub const MTP_WINDOW: usize = 11; // Median Time Past over last 11 blocks
 pub const MAX_FUTURE_BLOCK_TIME_SECS: i64 = 900; // 15 minutes future cap
 
@@ -78,7 +78,10 @@ pub const PEER_BAN_THRESHOLD: u32 = 100;
 pub const PEER_BAN_DURATION_SECS: u64 = 86_400; // 24 hours
 
 /// Target bounds for 256-bit difficulty targets (represented as u128 upper bits for ASERT).
-/// Mainnet initial target is moderately hard; Testnet target is very easy for fast testing.
-pub const MAINNET_MAX_TARGET: u128 = 0x0000_0000_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
-pub const TESTNET_MAX_TARGET: u128 = 0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+/// `INITIAL_TARGET` is calibrated for immediate single-CPU Block 1 launch (~65,536 hashes, ~30-120s),
+/// while `MAX_TARGET` is 256x easier so ASERT can smoothly lower difficulty below genesis if hashrate drops.
+pub const MAINNET_INITIAL_TARGET: u128 = 0x0000_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+pub const MAINNET_MAX_TARGET: u128 = 0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+pub const TESTNET_INITIAL_TARGET: u128 = 0x00FF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
+pub const TESTNET_MAX_TARGET: u128 = 0x0FFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
 pub const MIN_TARGET: u128 = 1;

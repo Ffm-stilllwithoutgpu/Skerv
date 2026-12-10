@@ -208,4 +208,23 @@ mod tests {
         // Timestamp > network + 900 rejected
         assert!(validate_timestamp(1101, &history, 200).is_err());
     }
+
+    #[test]
+    fn test_asert_drops_below_initial_target() {
+        use crate::constants::MAINNET_INITIAL_TARGET;
+        let anchor = AsertAnchor {
+            height: 0,
+            parent_timestamp: 1_796_889_600,
+            target: MAINNET_INITIAL_TARGET,
+        };
+        // If Block 1 is 1 half-life late, difficulty drops (target doubles) strictly above initial target.
+        let easier = compute_next_target(
+            &anchor,
+            0,
+            anchor.parent_timestamp + TARGET_BLOCK_TIME_SECS + ASERT_HALF_LIFE_SECS,
+            MAINNET_MAX_TARGET,
+        );
+        assert!(easier > MAINNET_INITIAL_TARGET);
+        assert!(easier <= MAINNET_MAX_TARGET);
+    }
 }

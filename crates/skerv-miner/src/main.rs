@@ -50,8 +50,13 @@ struct Args {
     #[arg(long, default_value_t = 2)]
     threads: usize,
 
-    /// Use RandomX Light mode (~256 MiB RAM) instead of Fast mode (~2.1 GiB RAM).
+    /// Use RandomX Fast mode (~2.1 GiB RAM) for maximum hashrate on dedicated machines.
+    /// Default is Light mode (~256 MiB RAM) so any PC or small VPS can mine out of the box.
     #[arg(long, default_value_t = false)]
+    fast: bool,
+
+    /// Explicitly select RandomX Light mode (~256 MiB RAM; now the default).
+    #[arg(long, default_value_t = false, hide = true)]
     light: bool,
 
     /// Optional maximum number of blocks to mine before exiting (0 = infinite).
@@ -138,10 +143,10 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let (mut client, mut rpc_base) = build_rpc_client(&args, &token)?;
-    let pow_mode = if args.light {
-        PowMode::Light
-    } else {
+    let pow_mode = if args.fast && !args.light {
         PowMode::Fast
+    } else {
+        PowMode::Light
     };
     let engine = Arc::new(RandomXEngine::new(pow_mode));
     let mut mined_blocks = 0u64;

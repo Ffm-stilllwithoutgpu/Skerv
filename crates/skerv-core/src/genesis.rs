@@ -10,8 +10,8 @@ pub const MAINNET_GENESIS_MESSAGE: &[u8] =
 pub const TESTNET_GENESIS_MESSAGE: &[u8] =
     b"SKERV TESTNET GENESIS - 2026-12-10 - Integration & audit network";
 
-pub const MAINNET_GENESIS_TIMESTAMP: i64 = 1_796_889_600; // 2026-12-10 08:00:00 UTC
-pub const TESTNET_GENESIS_TIMESTAMP: i64 = 1_796_889_600;
+pub const MAINNET_GENESIS_TIMESTAMP: i64 = 1_796_932_800; // 2026-12-10 20:00:00 UTC
+pub const TESTNET_GENESIS_TIMESTAMP: i64 = 1_796_932_800;
 
 /// Construct the canonical Genesis block for the chosen network.
 pub fn genesis_block(network: Network) -> Block {
@@ -30,7 +30,7 @@ pub fn genesis_block(network: Network) -> Block {
     };
 
     let tx_merkle_root = Block::compute_tx_merkle_root(&coinbase, &[]);
-    let target = network.max_target();
+    let target = network.initial_target();
     let header = BlockHeader {
         version: 1,
         height: 0,
