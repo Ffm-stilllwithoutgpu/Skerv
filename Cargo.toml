@@ -80,3 +80,6 @@ strip = true
 panic = "abort"
 debug = false
 overflow-checks = true
+
+[patch.crates-io]
+miden-project = { path = "patches/miden-project" }

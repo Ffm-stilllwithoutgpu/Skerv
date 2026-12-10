@@ -3540,8 +3540,6 @@ dependencies = [
 [[package]]
 name = "miden-project"
 version = "1.0.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10dad34bfb80e0a7133722ca617a836732be7bf6b864b83d71321db7959a79b1"
 dependencies = [
  "miden-assembly-syntax",
  "miden-core",

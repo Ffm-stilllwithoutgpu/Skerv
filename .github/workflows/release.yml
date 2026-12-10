@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
+  build-linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout source (SHA-256 compatible)
@@ -37,19 +37,99 @@ jobs:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=/home/runner=/build --remap-path-prefix=/home/runner/.cargo=/cargo"
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
 
-      - name: Package Linux artifacts
+      - name: Stage Linux binaries
         run: |
-          mkdir -p dist
-          cp target/x86_64-unknown-linux-gnu/release/skrvd dist/
-          cp target/x86_64-unknown-linux-gnu/release/skrv-miner dist/
-          cp target/x86_64-unknown-linux-gnu/release/skrv-cli dist/
-          tar -czf skerv-linux-x86_64.tar.gz -C dist .
-          sha256sum skerv-linux-x86_64.tar.gz > skerv-linux-x86_64.tar.gz.sha256
+          mkdir -p dist-linux
+          cp target/x86_64-unknown-linux-gnu/release/skrvd dist-linux/skrvd-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/skrv-miner dist-linux/skrv-miner-linux-x86_64
+          cp target/x86_64-unknown-linux-gnu/release/skrv-cli dist-linux/skrv-cli-linux-x86_64
+          (cd dist-linux && sha256sum skrvd-linux-x86_64 skrv-miner-linux-x86_64 skrv-cli-linux-x86_64 > SHA256SUMS-linux.txt)
 
-      - name: Upload artifacts
+      - name: Upload Linux binaries
         uses: actions/upload-artifact@v4
         with:
-          name: x86_64-unknown-linux-gnu
-          path: |
-            skerv-linux-x86_64.tar.gz
-            skerv-linux-x86_64.tar.gz.sha256
+          name: linux-x86_64
+          path: dist-linux/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout "${GITHUB_SHA}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binaries (Windows x86_64)
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ env.CARGO_HOME }}=/cargo"
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+
+      - name: Stage Windows binaries
+        shell: bash
+        run: |
+          mkdir -p dist-windows
+          cp target/x86_64-pc-windows-msvc/release/skrvd.exe dist-windows/skrvd.exe
+          cp target/x86_64-pc-windows-msvc/release/skrv-miner.exe dist-windows/skrv-miner.exe
+          cp target/x86_64-pc-windows-msvc/release/skrv-cli.exe dist-windows/skrv-cli.exe
+          (cd dist-windows && sha256sum skrvd.exe skrv-miner.exe skrv-cli.exe > SHA256SUMS-windows.txt)
+
+      - name: Upload skrvd.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: skrvd.exe
+          path: dist-windows/skrvd.exe
+
+      - name: Upload skrv-miner.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: skrv-miner.exe
+          path: dist-windows/skrv-miner.exe
+
+      - name: Upload skrv-cli.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: skrv-cli.exe
+          path: dist-windows/skrv-cli.exe
+
+      - name: Upload Windows checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHA256SUMS-windows
+          path: dist-windows/SHA256SUMS-windows.txt
+
+  publish-release:
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          cat SHA256SUMS-linux.txt SHA256SUMS-windows.txt > SHA256SUMS.txt
+          rm -f SHA256SUMS-linux.txt SHA256SUMS-windows.txt
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" * --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" * \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Skerv ${TAG}" \
+              --notes "Prebuilt CLI binaries for Windows (x86_64) and Linux (x86_64). Verify downloads against SHA256SUMS.txt."
+          fi
