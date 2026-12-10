@@ -128,8 +128,16 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let token = load_rpc_token(&args)?;
-    let (client, rpc_base) = build_rpc_client(&args, &token)?;
+    let mut token = loop {
+        match load_rpc_token(&args) {
+            Ok(t) => break t,
+            Err(e) => {
+                warn!("Waiting for RPC credentials ({e}), retrying in 2s...");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    };
+    let (mut client, mut rpc_base) = build_rpc_client(&args, &token)?;
     let pow_mode = if args.light {
         PowMode::Light
     } else {
@@ -158,7 +166,27 @@ async fn main() -> anyhow::Result<()> {
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() => r.json::<TemplateResponse>().await?,
+            Ok(r) if r.status().is_success() => match r.json::<TemplateResponse>().await {
+                Ok(tpl) => tpl,
+                Err(e) => {
+                    warn!("Invalid template response ({e}), retrying...");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            },
+            Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                warn!("RPC returned 401 Unauthorized; reloading RPC cookie and retrying...");
+                if let Ok(new_tok) = load_rpc_token(&args) {
+                    if let Ok((new_client, new_base)) = build_rpc_client(&args, &new_tok) {
+                        token = new_tok;
+                        let _ = &token;
+                        client = new_client;
+                        rpc_base = new_base;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
             Ok(r) => {
                 warn!("Template request failed ({}), retrying...", r.status());
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -276,16 +304,22 @@ async fn main() -> anyhow::Result<()> {
                 "Found valid PoW solution, submitting block"
             );
 
-            let submit = client
+            match client
                 .post(format!("{rpc_base}/submit_block"))
                 .json(&blk)
                 .send()
-                .await?;
-            if submit.status().is_success() {
-                mined_blocks += 1;
-                info!(height, total_mined = mined_blocks, "Block accepted by node");
-            } else {
-                warn!("Block rejected: {}", submit.text().await.unwrap_or_default());
+                .await
+            {
+                Ok(submit) if submit.status().is_success() => {
+                    mined_blocks += 1;
+                    info!(height, total_mined = mined_blocks, "Block accepted by node");
+                }
+                Ok(submit) => {
+                    warn!("Block rejected ({}): {}", submit.status(), submit.text().await.unwrap_or_default());
+                }
+                Err(e) => {
+                    warn!("Failed to submit block to node ({e}), continuing...");
+                }
             }
         }
     }

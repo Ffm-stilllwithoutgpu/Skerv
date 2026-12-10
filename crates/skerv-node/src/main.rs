@@ -28,9 +28,10 @@ use skerv_core::{
     block_subsidy, compute_next_target, compute_next_uniform_fee, genesis_block, target_to_work,
     validate_timestamp, AsertAnchor, Block, BlockHeader, CoinbaseTx, FeeRingBuffer, Hash, Network,
     NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH, DEFAULT_P2P_PORT,
-    DEFAULT_RPC_PORT, FEE_FLOOR, MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA, MAX_MEMPOOL_TXS,
-    MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE, MAX_WIRE_MESSAGE_SIZE,
-    MIN_TARGET, MTP_WINDOW, TESTNET_P2P_PORT, TESTNET_RPC_PORT,
+    DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA,
+    MAX_FUTURE_BLOCK_TIME_SECS, MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH,
+    MAX_STARK_PROOF_SIZE, MAX_WIRE_MESSAGE_SIZE, MIN_TARGET, MTP_WINDOW, TESTNET_P2P_PORT,
+    TESTNET_RPC_PORT,
 };
 use skerv_crypto::{
     hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
@@ -73,8 +74,8 @@ struct Args {
     #[arg(long, value_enum, default_value = "mainnet")]
     network: CliNetwork,
 
-    /// Node storage/operating mode.
-    #[arg(long, value_enum, default_value = "pruned")]
+    /// Node storage/operating mode (archival by default so local wallets can scan immediately).
+    #[arg(long, value_enum, default_value = "archival")]
     mode: CliMode,
 
     /// Data directory for chain database, .rpc_cookie, and peers.dat.
@@ -801,13 +802,23 @@ impl ChainState {
             return Ok(ApplyOutcome::NeedSync);
         };
 
-        // Strict anti-disk-spam pre-validation BEFORE persisting any side block,
-        // using fork-accurate RandomX epoch seed resolution!
+        // Strict anti-disk-spam & consensus pre-validation BEFORE persisting any side block,
+        // including coinbase reward/commitment, Merkle root, fee, timestamp, and fork-accurate RandomX PoW!
+        if block.header.version != 1 {
+            return Err("side block unsupported header version".into());
+        }
         if block.serialized_size() > MAX_BLOCK_SIZE {
             return Err("side block exceeds max size".into());
         }
-        if block.header.height != parent_blk.header.height + 1 {
+        if block.coinbase.extra_data.len() > MAX_COINBASE_EXTRA_DATA {
+            return Err("side block coinbase extra_data exceeds max length".into());
+        }
+        let h = block.header.height;
+        if h != parent_blk.header.height + 1 {
             return Err("side block height mismatch".into());
+        }
+        if block.header.timestamp > unix_now().saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
+            return Err("side block timestamp exceeds future cap".into());
         }
         let expected_target = compute_next_target(
             &self.asert_anchor,
@@ -825,18 +836,68 @@ impl ChainState {
         if block.header.cumulative_work != expected_work {
             return Err("side block cumulative_work mismatch".into());
         }
-        let seed_key = self.seed_key_for_parent(&block.header.prev_hash, block.header.height);
+        let expected_fee =
+            compute_next_uniform_fee(parent_blk.header.uniform_fee, parent_blk.serialized_size());
+        if block.header.uniform_fee != expected_fee {
+            return Err("side block uniform fee mismatch".into());
+        }
+        let expected_merkle = Block::compute_tx_merkle_root(&block.coinbase, &block.transactions);
+        if block.header.tx_merkle_root != expected_merkle {
+            return Err("side block tx_merkle_root mismatch".into());
+        }
+        if block.coinbase.height != h {
+            return Err("side block coinbase height mismatch".into());
+        }
+        let subsidy = block_subsidy(h);
+        if let Ok(Some(parent_snap)) = self.store.get_state_snapshot(&parent_blk.header.hash()) {
+            let expected_reward = subsidy.saturating_add(parent_snap.fee_ring.next_block_payout());
+            if block.coinbase.reward != expected_reward {
+                return Err(format!(
+                    "side block coinbase reward mismatch: got {}, expected {}",
+                    block.coinbase.reward, expected_reward
+                ));
+            }
+        } else if block.coinbase.reward < subsidy || block.coinbase.reward > EXACT_MAX_SUPPLY {
+            return Err("side block coinbase reward out of consensus bounds".into());
+        }
+        if block.coinbase.reward > 0 {
+            let Some(ref cb_out) = block.coinbase.output else {
+                return Err("side block missing coinbase stealth output".into());
+            };
+            if cb_out.kem_ciphertext.len() != HYBRID_KEM_CT_LEN
+                || cb_out.encrypted_note.len() != NOTE_CIPHERTEXT_FIXED_LEN
+            {
+                return Err("side block invalid coinbase stealth output shape".into());
+            }
+            let owner_pk_w = hash_to_word(&block.coinbase.owner_pk)
+                .ok_or_else(|| "side block non-canonical coinbase owner_pk".to_string())?;
+            let rand_w = hash_to_word(&Hash(block.coinbase.randomness))
+                .ok_or_else(|| "side block non-canonical coinbase randomness".to_string())?;
+            let expected_cb_commit = word_to_hash(zk_note_commitment(
+                block.coinbase.reward,
+                h + COINBASE_MATURITY,
+                owner_pk_w,
+                rand_w,
+            ));
+            if cb_out.commitment != expected_cb_commit {
+                return Err("side block coinbase commitment mismatch".into());
+            }
+        } else if block.coinbase.output.is_some() {
+            return Err("side block zero-reward block must not contain a coinbase output".into());
+        }
+
+        let seed_key = self.seed_key_for_parent(&block.header.prev_hash, h);
         if !self.pow.verify_header(&block.header, seed_key) {
             return Err("side block failed RandomX PoW check".into());
+        }
+
+        if block.header.cumulative_work > self.tip_header.cumulative_work {
+            return self.reorg_to_tip(block);
         }
 
         self.store
             .put_side_block(&block)
             .map_err(|e| format!("failed to store side block: {e}"))?;
-
-        if block.header.cumulative_work > self.tip_header.cumulative_work {
-            return self.reorg_to_tip(block);
-        }
 
         info!(
             height = block.header.height,

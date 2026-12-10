@@ -73,7 +73,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate a new 24-word BIP-39 wallet offline (Argon2id 64MiB + XChaCha20-Poly1305).
+    /// Generate a new 24-word BIP-39 wallet offline (Argon2id 128MiB + AES-256-GCM-SIV + XChaCha20-Poly1305).
     Init {
         /// Allow overwriting an existing wallet file.
         #[arg(long, default_value_t = false)]
@@ -88,7 +88,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Display the wallet's public ML-KEM-1024 stealth address (no password required).
+    /// Display the wallet's public Hybrid ML-KEM-1024 + HQC-256 stealth address (no password required).
     Address,
     /// Export an air-gapped View-Only Watch Key (`skrvview1...`, never exposes spend_secret).
     ExportViewKey,
