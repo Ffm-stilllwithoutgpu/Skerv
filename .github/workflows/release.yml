@@ -26,8 +26,14 @@ jobs:
             archive: skerv-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - name: Checkout source (SHA-256 compatible)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth 1 origin "${GITHUB_SHA}"
+          git checkout "${GITHUB_SHA}"
 
       - name: Install native build dependencies (Linux)
         if: runner.os == 'Linux'
