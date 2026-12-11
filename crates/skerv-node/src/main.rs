@@ -1404,12 +1404,19 @@ async fn rpc_check_nullifiers(
 async fn rpc_archival_outputs(
     State(app): State<Arc<AppState>>,
     Query(q): Query<ArchivalQuery>,
-) -> Result<Json<Vec<ArchivedStealthRecord>>, (StatusCode, String)> {
+) -> Result<([(header::HeaderName, String); 1], Json<Vec<ArchivedStealthRecord>>), (StatusCode, String)>
+{
     let chain = app.read_chain();
     let from = q.from.unwrap_or(0);
     let to = q.to.unwrap_or(chain.tip_header.height);
     if to < from {
-        return Ok(Json(vec![]));
+        return Ok((
+            [(
+                header::HeaderName::from_static("x-archival-last-height"),
+                to.to_string(),
+            )],
+            Json(vec![]),
+        ));
     }
     if to.saturating_sub(from) >= MAX_RPC_ARCHIVAL_RANGE {
         return Err((
@@ -1417,11 +1424,17 @@ async fn rpc_archival_outputs(
             format!("archival query span exceeds max {MAX_RPC_ARCHIVAL_RANGE} blocks per page"),
         ));
     }
-    let (records, _) = chain
+    let (records, last_included_height) = chain
         .store
         .get_archival_outputs_capped(from, to, MAX_RPC_ARCHIVAL_RECORDS)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(records))
+    Ok((
+        [(
+            header::HeaderName::from_static("x-archival-last-height"),
+            last_included_height.to_string(),
+        )],
+        Json(records),
+    ))
 }
 
 fn unix_now() -> i64 {
@@ -1726,14 +1739,23 @@ async fn main() -> anyhow::Result<()> {
                             // Track incoming branch headers by height for cross-epoch fork seed lookup!
                             let mut batch_by_height: HashMap<u64, Hash> = HashMap::new();
 
-                            // First header MUST connect to a locally known parent (prevents disconnected header DoS)
-                            if let Some(first) = headers.first() {
-                                if first.height == 0
-                                    || chain.store.get_header(&first.prev_hash).ok().flatten().is_none()
-                                {
-                                    err_msg = Some("disconnected sync header batch".into());
+                            // First header MUST connect to a locally known parent with exact height + 1
+                            // (prevents disconnected header DoS & future-height PoW bypass!)
+                            let batch_base_parent = if let Some(first) = headers.first() {
+                                match chain.store.get_header(&first.prev_hash).ok().flatten() {
+                                    Some(parent_hdr)
+                                        if parent_hdr.height.checked_add(1) == Some(first.height) =>
+                                    {
+                                        Some(first.prev_hash)
+                                    }
+                                    _ => {
+                                        err_msg = Some("disconnected or height-mismatched sync header batch".into());
+                                        None
+                                    }
                                 }
-                            }
+                            } else {
+                                None
+                            };
 
                             if err_msg.is_none() {
                                 for hdr in &headers {
@@ -1757,57 +1779,70 @@ async fn main() -> anyhow::Result<()> {
                                     batch_by_height.insert(hdr.height, hash);
                                     prev_h = Some((hash, hdr.height));
 
-                                    // Skip already-validated headers BEFORE running RandomX PoW (anti-CPU-DoS!)
-                                    if chain.store.get_header(&hash).ok().flatten().is_some() {
-                                        continue;
-                                    }
+                                    // Skip RandomX PoW re-check if header was already validated,
+                                    // and skip downloading if canonical or full block is already stored!
+                                    let is_canonical = chain
+                                        .store
+                                        .get_hash_by_height(hdr.height)
+                                        .ok()
+                                        .flatten()
+                                        == Some(hash);
+                                    let has_header =
+                                        chain.store.get_header(&hash).ok().flatten().is_some();
+                                    let has_block =
+                                        chain.store.get_block(&hash).ok().flatten().is_some();
 
-                                    // Cross-epoch fork-safe RandomX seed lookup: check batch first, then fork ancestors, then canonical
-                                    let seed_h = derive_seed_height(hdr.height);
-                                    let seed_blk_hash = batch_by_height.get(&seed_h).copied().or_else(|| {
-                                        // Walk side-chain ancestors if parent is known
-                                        let mut cur = hdr.prev_hash;
-                                        for _ in 0..256 {
-                                            let Ok(Some(anc)) = chain.store.get_header(&cur) else {
-                                                break;
-                                            };
-                                            if anc.height == seed_h {
-                                                return Some(cur);
-                                            }
-                                            if anc.height < seed_h || anc.height == 0 {
-                                                break;
-                                            }
-                                            if chain
-                                                .store
-                                                .get_hash_by_height(anc.height)
-                                                .ok()
-                                                .flatten()
-                                                == Some(cur)
-                                            {
-                                                return chain
+                                    if !has_header {
+                                        // Cross-epoch fork-safe RandomX seed lookup: check incoming batch first,
+                                        // then walk stored ancestors starting from `batch_base_parent` (always in DB!),
+                                        // then fall back to canonical height index.
+                                        let seed_h = derive_seed_height(hdr.height);
+                                        let seed_blk_hash = batch_by_height.get(&seed_h).copied().or_else(|| {
+                                            let mut cur = batch_base_parent?;
+                                            for _ in 0..256 {
+                                                let Ok(Some(anc)) = chain.store.get_header(&cur) else {
+                                                    break;
+                                                };
+                                                if anc.height == seed_h {
+                                                    return Some(cur);
+                                                }
+                                                if anc.height < seed_h || anc.height == 0 {
+                                                    break;
+                                                }
+                                                if chain
                                                     .store
-                                                    .get_hash_by_height(seed_h)
+                                                    .get_hash_by_height(anc.height)
                                                     .ok()
-                                                    .flatten();
+                                                    .flatten()
+                                                    == Some(cur)
+                                                {
+                                                    return chain
+                                                        .store
+                                                        .get_hash_by_height(seed_h)
+                                                        .ok()
+                                                        .flatten();
+                                                }
+                                                cur = anc.prev_hash;
                                             }
-                                            cur = anc.prev_hash;
-                                        }
-                                        chain.store.get_hash_by_height(seed_h).ok().flatten()
-                                    });
+                                            chain.store.get_hash_by_height(seed_h).ok().flatten()
+                                        });
 
-                                    if let Some(sb_hash) = seed_blk_hash {
-                                        let seed_key = derive_seed_key(chain.network, &sb_hash);
-                                        if !chain.pow.verify_header(hdr, seed_key) {
-                                            err_msg = Some(format!(
-                                                "sync header at height {} failed RandomX PoW",
-                                                hdr.height
-                                            ));
-                                            needed.clear();
-                                            break;
+                                        if let Some(sb_hash) = seed_blk_hash {
+                                            let seed_key = derive_seed_key(chain.network, &sb_hash);
+                                            if !chain.pow.verify_header(hdr, seed_key) {
+                                                err_msg = Some(format!(
+                                                    "sync header at height {} failed RandomX PoW",
+                                                    hdr.height
+                                                ));
+                                                needed.clear();
+                                                break;
+                                            }
                                         }
                                     }
 
-                                    needed.push(hash);
+                                    if !is_canonical && !has_block {
+                                        needed.push(hash);
+                                    }
                                     if needed.len() >= MAX_SYNC_BLOCKS_BATCH {
                                         break;
                                     }

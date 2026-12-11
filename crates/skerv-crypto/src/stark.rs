@@ -130,10 +130,10 @@ proc verify_input
     # Enforce is_dummy in {0, 1}
     dup push.0 eq swap dup push.1 eq movup.2 or assert
     drop
-    # Enforce valid u32 limbs and leaf_hi < 256 (leaf_idx < 2^40)
+    # Enforce valid u32 limbs, leaf_hi < 256 (leaf_idx < 2^40), AND pad == 0 (mem[47] == 0)!
     u32assert2
     dup.1 push.4294967040 u32and assertz
-    drop drop drop
+    drop drop assertz
 
     # 2. Read [amt_lo, amt_hi, unlock_lo, unlock_hi]
     adv_pushw

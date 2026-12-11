@@ -418,11 +418,18 @@ impl SkervNetwork {
         let block_topic = gossipsub::IdentTopic::new(format!("skerv/{magic_hex}/blocks/v1"));
         let tx_fluff_topic = gossipsub::IdentTopic::new(format!("skerv/{magic_hex}/tx-fluff/v1"));
 
-        // CRITICAL PRIVACY FIX: Use `Anonymous` gossipsub authenticity so Fluff broadcasts
-        // NEVER attach the originating/fluffing node's `PeerId` or Ed25519 signature!
+        // CRITICAL PRIVACY FIX: Use `Anonymous` gossipsub authenticity with content-based BLAKE3
+        // `message_id_fn` so Fluff broadcasts NEVER attach `PeerId` and NEVER collide on MessageId!
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(Duration::from_secs(1))
             .validation_mode(gossipsub::ValidationMode::Anonymous)
+            .message_id_fn(|msg: &gossipsub::Message| {
+                let mut h = blake3::Hasher::new();
+                h.update(b"SKERV_GOSSIP_MSG_ID_V1");
+                h.update(msg.topic.as_str().as_bytes());
+                h.update(&msg.data);
+                gossipsub::MessageId::from(h.finalize().as_bytes().to_vec())
+            })
             .max_transmit_size(MAX_WIRE_MESSAGE_SIZE)
             .build()
             .map_err(|e| format!("gossipsub config error: {e}"))?;
@@ -827,6 +834,11 @@ impl SkervNetwork {
                         let _ = self.swarm.disconnect_peer_id(peer_id);
                         return;
                     }
+                    if self.peer_ips.len() >= 10_000 {
+                        if let Some(&old_p) = self.peer_ips.keys().next() {
+                            self.peer_ips.remove(&old_p);
+                        }
+                    }
                     self.peer_ips.insert(peer_id, ip_str.clone());
                 }
 
@@ -873,7 +885,7 @@ impl SkervNetwork {
                     self.connected_peers.remove(&peer_id);
                     self.outbound_peers.remove(&peer_id);
                     self.peer_pq_eks.remove(&peer_id);
-                    self.peer_ips.remove(&peer_id);
+                    // Retain peer_ips entry (bounded to 10k) so async post-disconnect penalties still ban the IP!
                     self.peer_guard.unregister_peer(&peer_id);
                     let _ = event_tx.try_send(NetEvent::PeerDisconnected(peer_id));
                 }

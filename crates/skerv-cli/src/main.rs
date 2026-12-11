@@ -492,24 +492,22 @@ async fn fetch_consistent_archive(
             let end = cursor
                 .saturating_add(ARCHIVAL_SCAN_PAGE_SIZE - 1)
                 .min(status.height);
-            let page: Vec<ArchivedStealthRecord> = client
+            let resp = client
                 .get(format!("{rpc_base}/archival_outputs?from={cursor}&to={end}"))
                 .send()
                 .await?
-                .error_for_status()?
-                .json()
-                .await?;
-            let page_len = page.len();
-            let last_h = page.last().map(|r| r.block_height);
+                .error_for_status()?;
+            let server_last_h = resp
+                .headers()
+                .get("x-archival-last-height")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let page: Vec<ArchivedStealthRecord> = resp.json().await?;
+            let last_h = server_last_h.or_else(|| page.last().map(|r| r.block_height));
             all_records.extend(page);
-            // If server hit its per-page record cap before `end`, advance cleanly from last returned height
-            let next_cursor = if page_len >= 1_500 {
-                match last_h {
-                    Some(h) if h < end => h.saturating_add(1),
-                    _ => end.saturating_add(1),
-                }
-            } else {
-                end.saturating_add(1)
+            let next_cursor = match last_h {
+                Some(h) if h < end => h.saturating_add(1),
+                _ => end.saturating_add(1),
             };
             if end == u64::MAX || next_cursor <= cursor {
                 break;

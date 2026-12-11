@@ -291,21 +291,29 @@ impl ChainStore {
                 }
             }
 
-            // Evict dead side blocks older than tip - PRUNED_RETAIN_BLOCKS
+            // Evict dead side blocks older than tip - PRUNED_RETAIN_BLOCKS (guard against canonical hashes!)
             let min_side_h = height.saturating_sub(PRUNED_RETAIN_BLOCKS);
-            let mut stale_sides: Vec<[u8; 32]> = Vec::new();
+            let mut stale_sides: Vec<([u8; 32], u64)> = Vec::new();
             for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
                 let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
                 if v.value() < min_side_h {
                     if let Ok(arr) = k.value().try_into() {
-                        stale_sides.push(arr);
+                        stale_sides.push((arr, v.value()));
                     }
                 }
             }
-            for sh in stale_sides {
+            for (sh, sh_height) in stale_sides {
                 let _ = side_tbl.remove(sh.as_slice());
-                let _ = blocks.remove(sh.as_slice());
-                let _ = snaps.remove(sh.as_slice());
+                let is_canonical = height_idx
+                    .get(sh_height)
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .map(|g| g.value() == sh.as_slice())
+                    .unwrap_or(false);
+                if !is_canonical {
+                    let _ = headers.remove(sh.as_slice());
+                    let _ = blocks.remove(sh.as_slice());
+                    let _ = snaps.remove(sh.as_slice());
+                }
             }
         }
         write_txn
@@ -329,6 +337,9 @@ impl ChainStore {
             let mut headers = write_txn
                 .open_table(HEADERS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+            let height_idx = write_txn
+                .open_table(HEIGHT_INDEX_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
             let mut blocks = write_txn
                 .open_table(BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
@@ -336,7 +347,8 @@ impl ChainStore {
                 .open_table(SIDE_BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
 
-            // Hard cap stored side blocks to prevent disk-exhaustion DoS
+            // Hard cap stored side blocks to prevent disk-exhaustion DoS; also delete evicted
+            // non-canonical headers so future fork sync never skips an evicted side block!
             let mut existing: Vec<([u8; 32], u64)> = Vec::new();
             for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
                 let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
@@ -347,9 +359,17 @@ impl ChainStore {
             if existing.len() >= MAX_STORED_SIDE_BLOCKS {
                 existing.sort_by_key(|(_, h)| *h);
                 let to_evict = existing.len() + 1 - MAX_STORED_SIDE_BLOCKS;
-                for (ev_hash, _) in existing.into_iter().take(to_evict) {
+                for (ev_hash, ev_height) in existing.into_iter().take(to_evict) {
                     let _ = side_tbl.remove(ev_hash.as_slice());
-                    let _ = blocks.remove(ev_hash.as_slice());
+                    let is_canonical = height_idx
+                        .get(ev_height)
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        .map(|g| g.value() == ev_hash.as_slice())
+                        .unwrap_or(false);
+                    if !is_canonical {
+                        let _ = headers.remove(ev_hash.as_slice());
+                        let _ = blocks.remove(ev_hash.as_slice());
+                    }
                 }
             }
 
@@ -446,6 +466,10 @@ impl ChainStore {
                 }
             }
 
+            let mut side_tbl = write_txn
+                .open_table(SIDE_BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+
             // 3. Apply all blocks, snapshots, nullifiers, and archival records of the winning fork
             for ((block, snap), archived) in branch_blocks
                 .iter()
@@ -457,6 +481,9 @@ impl ChainStore {
                 let hdr_bytes = encode(&block.header)?;
                 let blk_bytes = encode(block)?;
                 let snap_bytes = encode(snap)?;
+
+                // Remove promoted canonical blocks from SIDE_BLOCKS_TABLE so they can NEVER be evicted!
+                let _ = side_tbl.remove(hash.as_bytes().as_slice());
 
                 let block_nfs: Vec<Hash> = block
                     .transactions
