@@ -1,19 +1,14 @@
-//! Beyond-Quantum Multi-Family Hybrid Stealth Cryptography (Defense-in-Depth):
+//! NIST Level 5 Post-Quantum Stealth Cryptography (Defense-in-Depth):
 //!
-//! Zero single point of cryptographic failure across 100+ years, combining **6 orthogonal primitives**:
-//! 1. **Dual-Family NIST Level 5 Hybrid KEM**:
-//!    - **FIPS 203 `ML-KEM-1024`** (Structured Module-LWE Lattices — `1,568 B` EK / `1,568 B` CT)
-//!    - **FIPS 207 `HQC-256`** (Quasi-Cyclic Error-Correcting Codes — `7,237 B` EK / `14,421 B` CT)
-//!    - Breaking EITHER lattices OR codes reveals ZERO bits of any key, amount, or view tag!
-//! 2. **Dual-Hash SP 800-227 Key Combiner**:
+//! 1. **FIPS 203 `ML-KEM-1024`** (NIST Level 5 Module-LWE Lattices — `1,568 B` EK / `1,568 B` CT)
+//! 2. **Dual-Hash Key Combiner**:
 //!    - **`BLAKE3-256`** (ARX Tree Hash) + **`SHA3-512`** (NIST FIPS 202 Keccak Sponge, 512-bit)
-//!    - Combines 768 bits of raw dual-KEM shared secrets + both ciphertexts.
 //! 3. **Cascaded Dual-AEAD Note Encryption (Constant 144-Byte On-Chain Ciphertext)**:
 //!    - Inner: **`AES-256-GCM-SIV`** (RFC 8452, 14-round SPN, Nonce-Misuse Resistant, key from SHA3-512)
 //!    - Outer: **`XChaCha20-Poly1305`** (20-round ARX, 192-bit Nonce, independent key from BLAKE3-256)
-//!    - Both layers authenticate explicit AAD binding `(commitment || view_tag || hybrid_kem_ct)`.
+//!    - Both layers authenticate explicit AAD binding `(commitment || view_tag || mlkem_ct)`.
 //! 4. **Air-Gapped Cold-Storage Watch-Only Keys (`StealthViewKeys`)**:
-//!    - Exports `(mlkem_seed || hqc_seed || spend_root_hash)` without ever exposing `spend_secret`.
+//!    - Exports `(mlkem_seed || spend_root_hash)` without ever exposing `spend_secret`.
 
 use crate::zk_primitives::{
     bytes_to_canonical_word, hash_to_word, word_to_hash, zk_note_commitment, zk_owner_pk,
@@ -24,7 +19,6 @@ use aes_gcm_siv::{
     Aes256GcmSiv, Nonce as AesNonce,
 };
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hqc_kem::hqc256;
 use miden_vm::Word;
 use ml_kem::{
     kem::{Decapsulate, Encapsulate, KeyExport},
@@ -41,14 +35,6 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const MLKEM1024_EK_LEN: usize = 1568;
 /// NIST Level 5 ML-KEM-1024 ciphertext byte length (FIPS 203).
 pub const MLKEM1024_CT_LEN: usize = 1568;
-/// NIST Level 5 HQC-256 encapsulation key byte length (FIPS 207).
-pub const HQC256_EK_LEN: usize = hqc256::PUBLIC_KEY_SIZE; // 7237
-/// NIST Level 5 HQC-256 ciphertext byte length (FIPS 207).
-pub const HQC256_CT_LEN: usize = hqc256::CIPHERTEXT_SIZE; // 14421
-/// Combined Dual-Family Hybrid KEM encapsulation key length (`ML-KEM-1024 || HQC-256` = 8,805 bytes).
-pub const HYBRID_KEM_EK_LEN: usize = MLKEM1024_EK_LEN + HQC256_EK_LEN;
-/// Combined Dual-Family Hybrid KEM ciphertext length (`ML-KEM-1024 || HQC-256` = 15,989 bytes).
-pub const HYBRID_KEM_CT_LEN: usize = MLKEM1024_CT_LEN + HQC256_CT_LEN;
 /// Constant padded plaintext length for `NotePlaintext` (prevents output-size fingerprinting).
 pub const NOTE_PLAINTEXT_PADDED_LEN: usize = 112;
 /// Exact on-chain Cascaded Dual-AEAD ciphertext length:
@@ -57,9 +43,9 @@ pub const NOTE_CIPHERTEXT_FIXED_LEN: usize = NOTE_PLAINTEXT_PADDED_LEN + 16 + 16
 
 #[derive(Debug, Error)]
 pub enum StealthError {
-    #[error("invalid hybrid ML-KEM-1024 + HQC-256 encapsulation key")]
+    #[error("invalid ML-KEM-1024 encapsulation key")]
     InvalidEncapsulationKey,
-    #[error("invalid hybrid ML-KEM-1024 + HQC-256 ciphertext")]
+    #[error("invalid ML-KEM-1024 ciphertext")]
     InvalidCiphertext,
     #[error("invalid stealth address encoding")]
     InvalidAddress,
@@ -119,25 +105,22 @@ struct HybridDerivedKeys {
     one_time_salt: [u8; 32],
 }
 
-fn combine_hybrid_secrets(
+fn combine_kem_secrets(
     ss_mlkem: &[u8],
-    ss_hqc: &[u8],
-    ct_hybrid: &[u8],
+    ct_mlkem: &[u8],
 ) -> HybridDerivedKeys {
     // 1. SHA3-512 (NIST FIPS 202 Keccak Sponge — 512-bit digest)
     let mut sha3_h = Sha3_512::new();
-    sha3_h.update(b"SKERV_HYBRID_KEM_SHA3_512_V3");
+    sha3_h.update(b"SKERV_MLKEM1024_SHA3_512_V4");
     sha3_h.update(ss_mlkem);
-    sha3_h.update(ss_hqc);
-    sha3_h.update(ct_hybrid);
+    sha3_h.update(ct_mlkem);
     let mut sha3_digest = sha3_h.finalize();
 
     // 2. BLAKE3-256 (ARX Tree Hash — independent hash family)
     let mut b3_h = blake3::Hasher::new();
-    b3_h.update(b"SKERV_HYBRID_KEM_BLAKE3_V3");
+    b3_h.update(b"SKERV_MLKEM1024_BLAKE3_V4");
     b3_h.update(ss_mlkem);
-    b3_h.update(ss_hqc);
-    b3_h.update(ct_hybrid);
+    b3_h.update(ct_mlkem);
     let mut b3_digest = *b3_h.finalize().as_bytes();
 
     // Fuse both digests via XOR + independent domain separations so breaking either
@@ -225,11 +208,11 @@ fn address_checksum(body: &[u8]) -> [u8; 8] {
     out
 }
 
-/// Public Dual-Family NIST Level 5 Hybrid Stealth Address (never written on-chain).
-/// Contains `ML-KEM-1024 EK (1,568 B) || HQC-256 EK (7,237 B)` and canonical `spend_root (32 B)`.
+/// Public NIST Level 5 ML-KEM-1024 Stealth Address (never written on-chain).
+/// Contains `ML-KEM-1024 EK (1,568 B)` and canonical `spend_root (32 B)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StealthAddress {
-    /// Raw hybrid encapsulation key bytes: `ML-KEM-1024 (1,568 B) || HQC-256 (7,237 B)`.
+    /// Raw FIPS 203 ML-KEM-1024 encapsulation key bytes (1,568 B).
     pub kem_ek_bytes: Vec<u8>,
     /// Public `spend_root = hdword(DOM_SPEND_ROOT, spend_secret)` verified in-circuit.
     pub spend_root_hash: Hash,
@@ -238,7 +221,7 @@ pub struct StealthAddress {
 impl StealthAddress {
     /// Encode as a human-readable `skrv1...` string with 8-byte dual-hash (`BLAKE3 || SHA3`) checksum.
     pub fn encode(&self) -> String {
-        let mut payload = Vec::with_capacity(HYBRID_KEM_EK_LEN + 32 + 8);
+        let mut payload = Vec::with_capacity(MLKEM1024_EK_LEN + 32 + 8);
         payload.extend_from_slice(&self.kem_ek_bytes);
         payload.extend_from_slice(self.spend_root_hash.as_bytes());
         let chk = address_checksum(&payload);
@@ -250,17 +233,17 @@ impl StealthAddress {
     pub fn decode(s: &str) -> Result<Self, StealthError> {
         let hex_part = s.strip_prefix("skrv1").ok_or(StealthError::InvalidAddress)?;
         let bytes = hex::decode(hex_part).map_err(|_| StealthError::InvalidAddress)?;
-        if bytes.len() != HYBRID_KEM_EK_LEN + 32 + 8 {
+        if bytes.len() != MLKEM1024_EK_LEN + 32 + 8 {
             return Err(StealthError::InvalidAddress);
         }
-        let body = &bytes[..HYBRID_KEM_EK_LEN + 32];
-        let chk = &bytes[HYBRID_KEM_EK_LEN + 32..];
+        let body = &bytes[..MLKEM1024_EK_LEN + 32];
+        let chk = &bytes[MLKEM1024_EK_LEN + 32..];
         if chk != address_checksum(body) {
             return Err(StealthError::InvalidAddress);
         }
-        let kem_ek_bytes = body[..HYBRID_KEM_EK_LEN].to_vec();
+        let kem_ek_bytes = body[..MLKEM1024_EK_LEN].to_vec();
         let mut spend_root = [0u8; 32];
-        spend_root.copy_from_slice(&body[HYBRID_KEM_EK_LEN..]);
+        spend_root.copy_from_slice(&body[MLKEM1024_EK_LEN..]);
         let spend_root_hash = Hash(spend_root);
         if hash_to_word(&spend_root_hash).is_none() {
             return Err(StealthError::InvalidAddress);
@@ -271,9 +254,9 @@ impl StealthAddress {
         })
     }
 
-    /// Encapsulate a constant-size Multi-Family Hybrid stealth output to this address:
-    /// 1. Run `ML-KEM-1024.Encaps` (Lattices) AND `HQC-256.Encaps` (Codes).
-    /// 2. Combine 768 bits of shared secrets + both ciphertexts via `BLAKE3 + SHA3-512`.
+    /// Encapsulate a constant-size NIST Level 5 ML-KEM-1024 stealth output to this address:
+    /// 1. Run FIPS 203 `ML-KEM-1024.Encaps`.
+    /// 2. Combine shared secret + ciphertext via `BLAKE3 + SHA3-512`.
     /// 3. Derive unlinkable `owner_pk` and encrypt padded `NotePlaintext` with CASCADED
     ///    `XChaCha20-Poly1305(AES-256-GCM-SIV(padded, aad), aad)` (`144` bytes exact).
     pub fn create_stealth_output(
@@ -281,40 +264,25 @@ impl StealthAddress {
         amount: u64,
         unlock_height: u64,
     ) -> Result<(StealthOutputData, NotePlaintext, Hash), StealthError> {
-        if self.kem_ek_bytes.len() != HYBRID_KEM_EK_LEN {
+        if self.kem_ek_bytes.len() != MLKEM1024_EK_LEN {
             return Err(StealthError::InvalidEncapsulationKey);
         }
-        let mlkem_ek_slice = &self.kem_ek_bytes[..MLKEM1024_EK_LEN];
-        let hqc_ek_slice = &self.kem_ek_bytes[MLKEM1024_EK_LEN..];
 
-        // Family 1: FIPS 203 ML-KEM-1024 (Module-LWE Lattices)
-        let ek_arr: ml_kem::Key<MlKemEk<MlKem1024>> = mlkem_ek_slice
+        // FIPS 203 ML-KEM-1024 (NIST Level 5 Module-LWE Lattices)
+        let ek_arr: ml_kem::Key<MlKemEk<MlKem1024>> = self
+            .kem_ek_bytes
+            .as_slice()
             .try_into()
             .map_err(|_| StealthError::InvalidEncapsulationKey)?;
         let mlkem_ek =
             MlKemEk::<MlKem1024>::new(&ek_arr).map_err(|_| StealthError::InvalidEncapsulationKey)?;
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate();
 
-        // Family 2: FIPS 207 HQC-256 (Quasi-Cyclic Error-Correcting Codes)
-        let hqc_ek = hqc256::EncapsulationKey::try_from(hqc_ek_slice)
-            .map_err(|_| StealthError::InvalidEncapsulationKey)?;
-        let mut hqc_msg = [0u8; hqc256::MESSAGE_SIZE];
-        let mut hqc_salt = [0u8; 16];
-        getrandom::fill(&mut hqc_msg).map_err(|_| StealthError::RngFailed)?;
-        getrandom::fill(&mut hqc_salt).map_err(|_| StealthError::RngFailed)?;
-        let (hqc_ct, ss_hqc) = hqc_ek
-            .encapsulate_deterministic(&hqc_msg, &hqc_salt)
-            .map_err(|_| StealthError::EncryptionFailed)?;
-        hqc_msg.zeroize();
-        hqc_salt.zeroize();
-
-        let mut hybrid_ct = Vec::with_capacity(HYBRID_KEM_CT_LEN);
-        hybrid_ct.extend_from_slice(mlkem_ct.as_slice());
-        hybrid_ct.extend_from_slice(hqc_ct.as_ref());
-        debug_assert_eq!(hybrid_ct.len(), HYBRID_KEM_CT_LEN);
+        let kem_ct = mlkem_ct.as_slice().to_vec();
+        debug_assert_eq!(kem_ct.len(), MLKEM1024_CT_LEN);
 
         // Dual-Hash Combiner (BLAKE3 + SHA3-512)
-        let derived = combine_hybrid_secrets(ss_mlkem.as_ref(), ss_hqc.as_ref(), &hybrid_ct);
+        let derived = combine_kem_secrets(ss_mlkem.as_ref(), &kem_ct);
         let owner_pk = derive_one_time_owner_pk(&self.spend_root_hash, &derived.one_time_salt);
 
         let mut raw_rand = [0u8; 32];
@@ -331,7 +299,7 @@ impl StealthAddress {
             one_time_salt: derived.one_time_salt,
         };
         let commitment = note.commitment(&owner_pk);
-        let aad = note_aead_aad(&commitment, derived.view_tag, &hybrid_ct);
+        let aad = note_aead_aad(&commitment, derived.view_tag, &kem_ct);
 
         let serialized_note = bincode::serde::encode_to_vec(&note, bincode::config::standard())
             .map_err(|_| StealthError::EncryptionFailed)?;
@@ -374,7 +342,7 @@ impl StealthAddress {
         let output = StealthOutputData {
             commitment,
             view_tag: derived.view_tag,
-            kem_ciphertext: hybrid_ct,
+            kem_ciphertext: kem_ct,
             aead_nonce: nonce_bytes,
             encrypted_note,
         };
@@ -385,21 +353,19 @@ impl StealthAddress {
 
 /// Air-gapped Cold-Storage Watch-Only Key (`skrvview1...`).
 ///
-/// Contains ONLY the deterministic `(mlkem_seed || hqc_seed)` and public `spend_root_hash`.
+/// Contains ONLY the deterministic `mlkem_seed` and public `spend_root_hash`.
 /// Can detect and decrypt all incoming funds online while keeping `spend_secret` 100% air-gapped!
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StealthViewKeys {
     mlkem_seed: [u8; 64],
-    hqc_seed: [u8; 32],
     #[zeroize(skip)]
     spend_root_hash: Hash,
 }
 
 impl StealthViewKeys {
     pub fn encode(&self) -> String {
-        let mut payload = Vec::with_capacity(64 + 32 + 32 + 8);
+        let mut payload = Vec::with_capacity(64 + 32 + 8);
         payload.extend_from_slice(&self.mlkem_seed);
-        payload.extend_from_slice(&self.hqc_seed);
         payload.extend_from_slice(self.spend_root_hash.as_bytes());
         let chk = address_checksum(&payload);
         payload.extend_from_slice(&chk);
@@ -411,27 +377,24 @@ impl StealthViewKeys {
             .strip_prefix("skrvview1")
             .ok_or(StealthError::InvalidViewKey)?;
         let bytes = hex::decode(hex_part).map_err(|_| StealthError::InvalidViewKey)?;
-        if bytes.len() != 64 + 32 + 32 + 8 {
+        if bytes.len() != 64 + 32 + 8 {
             return Err(StealthError::InvalidViewKey);
         }
-        let body = &bytes[..128];
-        let chk = &bytes[128..];
+        let body = &bytes[..96];
+        let chk = &bytes[96..];
         if chk != address_checksum(body) {
             return Err(StealthError::InvalidViewKey);
         }
         let mut mlkem_seed = [0u8; 64];
         mlkem_seed.copy_from_slice(&body[..64]);
-        let mut hqc_seed = [0u8; 32];
-        hqc_seed.copy_from_slice(&body[64..96]);
         let mut sr = [0u8; 32];
-        sr.copy_from_slice(&body[96..128]);
+        sr.copy_from_slice(&body[64..96]);
         let spend_root_hash = Hash(sr);
         if hash_to_word(&spend_root_hash).is_none() {
             return Err(StealthError::InvalidViewKey);
         }
         Ok(Self {
             mlkem_seed,
-            hqc_seed,
             spend_root_hash,
         })
     }
@@ -441,37 +404,27 @@ impl StealthViewKeys {
         MlKemDk::<MlKem1024>::from_seed(seed_arr)
     }
 
-    fn hqc_keypair(&self) -> (hqc256::EncapsulationKey, hqc256::DecapsulationKey) {
-        hqc256::generate_key_deterministic(&self.hqc_seed)
-    }
-
     pub fn public_address(&self) -> StealthAddress {
         let mlkem_dk = self.mlkem_dk();
         let mlkem_ek = mlkem_dk.encapsulation_key().to_bytes();
-        let (hqc_ek, _) = self.hqc_keypair();
-        let mut kem_ek_bytes = Vec::with_capacity(HYBRID_KEM_EK_LEN);
-        kem_ek_bytes.extend_from_slice(mlkem_ek.as_slice());
-        kem_ek_bytes.extend_from_slice(hqc_ek.as_ref());
         StealthAddress {
-            kem_ek_bytes,
+            kem_ek_bytes: mlkem_ek.as_slice().to_vec(),
             spend_root_hash: self.spend_root_hash,
         }
     }
 
-    /// Build a high-speed reusable `StealthScanner` that expands ML-KEM-1024 and HQC-256
-    /// decapsulation keys ONCE for fast batch scanning of archival blocks.
+    /// Build a high-speed reusable `StealthScanner` that expands the ML-KEM-1024
+    /// decapsulation key ONCE for fast batch scanning of archival blocks.
     pub fn scanner(&self) -> StealthScanner {
         let mlkem_dk = self.mlkem_dk();
-        let (_, hqc_dk) = self.hqc_keypair();
         StealthScanner {
             mlkem_dk,
-            hqc_dk,
             spend_root_hash: self.spend_root_hash,
         }
     }
 
-    /// Scan an on-chain stealth output using BOTH ML-KEM-1024 + HQC-256 decapsulation,
-    /// hybrid view-tag reject, and cascaded XChaCha20-Poly1305 -> AES-256-GCM-SIV decryption.
+    /// Scan an on-chain stealth output using ML-KEM-1024 decapsulation,
+    /// view-tag reject, and cascaded XChaCha20-Poly1305 -> AES-256-GCM-SIV decryption.
     pub fn try_scan_output(
         &self,
         output: &StealthOutputData,
@@ -480,11 +433,10 @@ impl StealthViewKeys {
     }
 }
 
-/// Pre-expanded high-speed batch scanner holding `ML-KEM-1024` and `HQC-256` decapsulation keys
-/// in RAM (both zeroized automatically on drop) so batch scanning never repeats KeyGen.
+/// Pre-expanded high-speed batch scanner holding the `ML-KEM-1024` decapsulation key
+/// in RAM (zeroized automatically on drop) so batch scanning never repeats KeyGen.
 pub struct StealthScanner {
     mlkem_dk: MlKemDk<MlKem1024>,
-    hqc_dk: hqc256::DecapsulationKey,
     spend_root_hash: Hash,
 }
 
@@ -494,29 +446,20 @@ impl StealthScanner {
         &self,
         output: &StealthOutputData,
     ) -> Result<Option<(NotePlaintext, Hash)>, StealthError> {
-        if output.kem_ciphertext.len() != HYBRID_KEM_CT_LEN {
+        if output.kem_ciphertext.len() != MLKEM1024_CT_LEN {
             return Err(StealthError::InvalidCiphertext);
         }
-        let mlkem_ct_slice = &output.kem_ciphertext[..MLKEM1024_CT_LEN];
-        let hqc_ct_slice = &output.kem_ciphertext[MLKEM1024_CT_LEN..];
 
-        // 1. Decapsulate ML-KEM-1024 (Module-LWE Lattices)
-        let mlkem_ct_arr: MlKemCiphertext<MlKem1024> = mlkem_ct_slice
+        // 1. Decapsulate ML-KEM-1024 (FIPS 203 Module-LWE Lattices)
+        let mlkem_ct_arr: MlKemCiphertext<MlKem1024> = output
+            .kem_ciphertext
+            .as_slice()
             .try_into()
             .map_err(|_| StealthError::InvalidCiphertext)?;
         let ss_mlkem = self.mlkem_dk.decapsulate(&mlkem_ct_arr);
 
-        // 2. Decapsulate HQC-256 (Quasi-Cyclic Error-Correcting Codes)
-        let hqc_ct = hqc256::Ciphertext::try_from(hqc_ct_slice)
-            .map_err(|_| StealthError::InvalidCiphertext)?;
-        let ss_hqc = self.hqc_dk.decapsulate(&hqc_ct);
-
-        // 3. Dual-Hash Combiner & Hybrid View-Tag reject (zero metadata leak even if lattices fall!)
-        let derived = combine_hybrid_secrets(
-            ss_mlkem.as_ref(),
-            ss_hqc.as_ref(),
-            &output.kem_ciphertext,
-        );
+        // 2. Dual-Hash Combiner & View-Tag reject
+        let derived = combine_kem_secrets(ss_mlkem.as_ref(), &output.kem_ciphertext);
         if derived.view_tag != output.view_tag {
             return Ok(None);
         }
@@ -579,20 +522,18 @@ impl StealthScanner {
     }
 }
 
-/// Master Multi-Family NIST Level 5 wallet keys derived deterministically from a 64-byte BIP-39 seed.
+/// Master NIST Level 5 wallet keys derived deterministically from a 64-byte BIP-39 seed.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct StealthWalletKeys {
     /// 64-byte ML-KEM-1024 deterministic seed `(d || z)` per FIPS 203.
     mlkem_seed: [u8; 64],
-    /// 32-byte HQC-256 deterministic seed per FIPS 207.
-    hqc_seed: [u8; 32],
     /// 32-byte canonical master spend secret (`spend_secret` proven in-circuit inside Miden VM).
     spend_secret: [u8; 32],
 }
 
 impl StealthWalletKeys {
-    /// Deterministically derive ML-KEM-1024, HQC-256, and spend secret from BIP-39 seed using
-    /// BOTH BLAKE3-256 and SHA3-512!
+    /// Deterministically derive ML-KEM-1024 and spend secret from BIP-39 seed using
+    /// BOTH BLAKE3-256 and SHA3-512.
     pub fn from_master_seed(seed: &[u8]) -> Self {
         let mut s3_mlkem = Sha3_512::new();
         s3_mlkem.update(b"SKERV_WALLET_MLKEM1024_SHA3_V3");
@@ -607,17 +548,6 @@ impl StealthWalletKeys {
             mlkem_seed[32 + i] = b3_z.0[i] ^ s3_m[32 + i];
         }
         s3_m.zeroize();
-
-        let mut s3_hqc = Sha3_512::new();
-        s3_hqc.update(b"SKERV_WALLET_HQC256_SHA3_V3");
-        s3_hqc.update(seed);
-        let mut s3_h = s3_hqc.finalize();
-        let b3_h = Hash::blake3_domain(b"SKERV_WALLET_HQC256_B3_V3", seed);
-        let mut hqc_seed = [0u8; 32];
-        for i in 0..32 {
-            hqc_seed[i] = b3_h.0[i] ^ s3_h[i];
-        }
-        s3_h.zeroize();
 
         let mut s3_spend = Sha3_512::new();
         s3_spend.update(b"SKERV_WALLET_SPEND_SHA3_V3");
@@ -634,7 +564,6 @@ impl StealthWalletKeys {
 
         Self {
             mlkem_seed,
-            hqc_seed,
             spend_secret,
         }
     }
@@ -644,7 +573,6 @@ impl StealthWalletKeys {
         let spend_root_hash = word_to_hash(zk_spend_root(self.spend_secret_word()));
         StealthViewKeys {
             mlkem_seed: self.mlkem_seed,
-            hqc_seed: self.hqc_seed,
             spend_root_hash,
         }
     }
@@ -694,23 +622,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_hybrid_mlkem1024_hqc256_dual_aead_and_view_only() {
+    fn test_mlkem1024_dual_aead_and_view_only() {
         let alice = StealthWalletKeys::from_master_seed(b"alice-deterministic-seed-material-32b");
         let bob = StealthWalletKeys::from_master_seed(b"bob-deterministic-seed-material-32b!!");
 
         let bob_addr = bob.public_address();
-        assert_eq!(bob_addr.kem_ek_bytes.len(), HYBRID_KEM_EK_LEN);
+        assert_eq!(bob_addr.kem_ek_bytes.len(), MLKEM1024_EK_LEN);
         let encoded = bob_addr.encode();
         let decoded = StealthAddress::decode(&encoded).expect("address decode");
         assert_eq!(bob_addr, decoded);
 
         let (output, sent_note, _) = decoded
             .create_stealth_output(500_000_000, 120)
-            .expect("create hybrid stealth output");
-        assert_eq!(output.kem_ciphertext.len(), HYBRID_KEM_CT_LEN);
+            .expect("create stealth output");
+        assert_eq!(output.kem_ciphertext.len(), MLKEM1024_CT_LEN);
         assert_eq!(output.encrypted_note.len(), NOTE_CIPHERTEXT_FIXED_LEN);
 
-        // Full wallet scans and recovers note through both KEMs and both AEAD layers
+        // Full wallet scans and recovers note through ML-KEM-1024 and both AEAD layers
         let recovered = bob
             .try_scan_output(&output)
             .expect("scan")
@@ -726,14 +654,10 @@ mod tests {
         let (view_note, _) = vk.try_scan_output(&output).unwrap().expect("view key scan");
         assert_eq!(view_note.amount, 500_000_000);
 
-        // Flipping 1 bit in ML-KEM ciphertext OR HQC-256 ciphertext OR commitment breaks recovery!
+        // Flipping 1 bit in ML-KEM ciphertext OR commitment breaks recovery!
         let mut tamper_mlkem = output.clone();
         tamper_mlkem.kem_ciphertext[0] ^= 0x01;
         assert!(bob.try_scan_output(&tamper_mlkem).unwrap().is_none());
-
-        let mut tamper_hqc = output.clone();
-        tamper_hqc.kem_ciphertext[MLKEM1024_CT_LEN + 10] ^= 0x01;
-        assert!(bob.try_scan_output(&tamper_hqc).unwrap().is_none());
 
         let mut tamper_commit = output.clone();
         tamper_commit.commitment.0[0] ^= 0xFF;
@@ -812,7 +736,7 @@ mod tests {
             .unwrap();
         assert_eq!(hex::encode(&x_ct), x_expected_hex);
 
-        // 5. FIPS 203 ML-KEM-1024 & FIPS 207 HQC-256 Deterministic KeyGen + Implicit Rejection
+        // 5. FIPS 203 ML-KEM-1024 Deterministic KeyGen + Implicit Rejection
         let mlkem_dk1 = MlKemDk::<MlKem1024>::from_seed([0x42u8; 64].into());
         let mlkem_dk2 = MlKemDk::<MlKem1024>::from_seed([0x42u8; 64].into());
         assert_eq!(
@@ -820,25 +744,12 @@ mod tests {
             mlkem_dk2.encapsulation_key().to_bytes().as_slice()
         );
         assert_eq!(mlkem_dk1.encapsulation_key().to_bytes().len(), MLKEM1024_EK_LEN);
-
-        let (hqc_ek1, hqc_dk1) = hqc256::generate_key_deterministic(&[0x24u8; 32]);
-        let (hqc_ek2, _) = hqc256::generate_key_deterministic(&[0x24u8; 32]);
-        assert_eq!(hqc_ek1.as_ref(), hqc_ek2.as_ref());
-        let (hqc_ct1, hqc_ss1) = hqc_ek1
-            .encapsulate_deterministic(&[0x11u8; hqc256::MESSAGE_SIZE], &[0x22u8; 16])
-            .unwrap();
-        let (hqc_ct2, hqc_ss2) = hqc_ek2
-            .encapsulate_deterministic(&[0x11u8; hqc256::MESSAGE_SIZE], &[0x22u8; 16])
-            .unwrap();
-        assert_eq!(hqc_ct1.as_ref(), hqc_ct2.as_ref());
-        assert_eq!(hqc_ss1.as_ref(), hqc_ss2.as_ref());
-        assert_eq!(hqc_dk1.decapsulate(&hqc_ct1).as_ref(), hqc_ss1.as_ref());
-
-        // Corrupted HQC-256 ciphertext triggers constant-time implicit rejection (different secret)
-        let mut bad_ct_bytes = hqc_ct1.as_ref().to_vec();
+        let (ct, ss) = mlkem_dk1.encapsulation_key().encapsulate();
+        assert_eq!(mlkem_dk1.decapsulate(&ct).as_ref(), ss.as_ref());
+        let mut bad_ct_bytes = ct.as_slice().to_vec();
         bad_ct_bytes[0] ^= 0x01;
-        let bad_hqc_ct = hqc256::Ciphertext::try_from(bad_ct_bytes.as_slice()).unwrap();
-        assert_ne!(hqc_dk1.decapsulate(&bad_hqc_ct).as_ref(), hqc_ss1.as_ref());
+        let bad_ct: MlKemCiphertext<MlKem1024> = bad_ct_bytes.as_slice().try_into().unwrap();
+        assert_ne!(mlkem_dk1.decapsulate(&bad_ct).as_ref(), ss.as_ref());
     }
 
     #[test]
@@ -860,11 +771,11 @@ mod tests {
         assert!(found);
 
         println!("=== SKERV REAL CRYPTO BENCHMARKS ===");
-        println!("Hybrid Address Size:  {} bytes (ML-KEM-1024 1568B + HQC-256 7237B + spend_root 32B + chk 8B)", bob_addr.encode().len() / 2);
-        println!("Hybrid KEM CT Size:   {} bytes (ML-KEM-1024 1568B + HQC-256 14421B)", output.kem_ciphertext.len());
-        println!("Dual-AEAD Note Size:  {} bytes (AES-256-GCM-SIV + XChaCha20-Poly1305)", output.encrypted_note.len());
-        println!("KeyGen+Scanner Init:  {keygen_ms:.2} ms");
-        println!("Hybrid Encaps+AEAD:   {encaps_ms:.2} ms");
-        println!("Hybrid Decaps+AEAD:   {decaps_ms:.2} ms");
+        println!("ML-KEM-1024 Address Size: {} bytes (ML-KEM-1024 1568B + spend_root 32B + chk 8B)", bob_addr.encode().len() / 2);
+        println!("ML-KEM-1024 CT Size:      {} bytes", output.kem_ciphertext.len());
+        println!("Dual-AEAD Note Size:      {} bytes (AES-256-GCM-SIV + XChaCha20-Poly1305)", output.encrypted_note.len());
+        println!("KeyGen+Scanner Init:      {keygen_ms:.2} ms");
+        println!("Encaps+AEAD:              {encaps_ms:.2} ms");
+        println!("Decaps+AEAD:              {decaps_ms:.2} ms");
     }
 }

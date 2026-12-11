@@ -2030,22 +2030,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hqc-kem"
-version = "0.1.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3670c85d01e75ce135a5109d23a8c717db8413526f3aa1cc2a1e8568f32e3411"
-dependencies = [
- "ctutils",
- "pkcs8",
- "rand 0.10.5",
- "sha3",
- "shake",
- "subtle",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5615,7 +5599,6 @@ dependencies = [
  "chacha20poly1305",
  "getrandom 0.3.4",
  "hex",
- "hqc-kem",
  "miden-core-lib",
  "miden-crypto",
  "miden-vm",
@@ -5656,7 +5639,6 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "hex",
- "hqc-kem",
  "libp2p",
  "ml-kem",
  "rand 0.9.5",

@@ -148,16 +148,16 @@ pub enum NodeMode {
     Miner,
 }
 
-/// Serialized stealth output (Hybrid NIST Level 5 ML-KEM-1024 + HQC-256 ciphertext +
+/// Serialized stealth output (FIPS 203 NIST Level 5 ML-KEM-1024 ciphertext +
 /// 1-byte view tag + Cascaded AES-256-GCM-SIV / XChaCha20-Poly1305 encrypted note).
-/// Retained forever by Archival nodes (~16.2 KB per output, ~32.4 KB per 2-out tx).
+/// Retained forever by Archival nodes (~1.8 KB per output, ~3.6 KB per 2-out tx).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StealthOutputData {
     /// In-circuit Eidos commitment added to the Depth-40 AOCL Merkle tree.
     pub commitment: Hash,
-    /// 1-byte View Tag derived via Dual-Hash (BLAKE3 + SHA3-512) over both KEM secrets.
+    /// 1-byte View Tag derived via Dual-Hash (BLAKE3 + SHA3-512) over the ML-KEM-1024 shared secret.
     pub view_tag: u8,
-    /// Hybrid NIST Level 5 KEM ciphertext: `ML-KEM-1024 (1,568 B) || HQC-256 (14,421 B)` = 15,989 B.
+    /// NIST Level 5 ML-KEM-1024 ciphertext (1,568 bytes).
     pub kem_ciphertext: Vec<u8>,
     /// 24-byte outer XChaCha20-Poly1305 nonce (also folds into inner AES-256-GCM-SIV nonce).
     pub aead_nonce: [u8; 24],

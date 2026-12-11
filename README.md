@@ -2,7 +2,7 @@
 
 Skerv (`SKRV`) is a PoW privacy coin written in Rust. No pre-mine, no elliptic curves, no trusted setup.
 
-It uses RandomX for mining, hybrid ML-KEM-1024 + HQC-256 stealth addresses with AES-256-GCM-SIV and XChaCha20-Poly1305 note encryption, and Miden VM STARKs (BLAKE3-256 FRI) for fixed 2-in/2-out transactions. Supply caps at 20,999,999.8635 SKRV (10 SKRV initial subsidy, halving every 1,050,000 blocks, 120s target via integer ASERT).
+It uses RandomX for mining, FIPS 203 ML-KEM-1024 stealth addresses with AES-256-GCM-SIV and XChaCha20-Poly1305 note encryption, and Miden VM STARKs (BLAKE3-256 FRI) for fixed 2-in/2-out transactions. Supply caps at 20,999,999.8635 SKRV (10 SKRV initial subsidy, halving every 1,050,000 blocks, 120s target via integer ASERT).
 
 Protocol details are in [SPEC.md](SPEC.md).
 

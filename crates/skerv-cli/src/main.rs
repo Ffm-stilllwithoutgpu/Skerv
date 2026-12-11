@@ -88,7 +88,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Display the wallet's public Hybrid ML-KEM-1024 + HQC-256 stealth address (no password required).
+    /// Display the wallet's public FIPS 203 ML-KEM-1024 stealth address (no password required).
     Address,
     /// Export an air-gapped View-Only Watch Key (`skrvview1...`, never exposes spend_secret).
     ExportViewKey,

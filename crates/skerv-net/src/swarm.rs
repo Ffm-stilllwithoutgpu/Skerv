@@ -18,7 +18,6 @@ use aes_gcm_siv::{
 };
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use futures::StreamExt;
-use hqc_kem::hqc256;
 use libp2p::{
     gossipsub, identify, kad, noise, ping,
     request_response::{self, ProtocolSupport},
@@ -41,40 +40,26 @@ use zeroize::Zeroize;
 
 const P2P_MLKEM1024_EK_LEN: usize = 1568;
 const P2P_MLKEM1024_CT_LEN: usize = 1568;
-const P2P_HQC256_EK_LEN: usize = hqc256::PUBLIC_KEY_SIZE;
-const P2P_HQC256_CT_LEN: usize = hqc256::CIPHERTEXT_SIZE;
-const P2P_HYBRID_EK_LEN: usize = P2P_MLKEM1024_EK_LEN + P2P_HQC256_EK_LEN; // 8,805 bytes
-const P2P_HYBRID_CT_LEN: usize = P2P_MLKEM1024_CT_LEN + P2P_HQC256_CT_LEN; // 15,989 bytes
 
-/// Ephemeral per-session Hybrid NIST Level 5 (`ML-KEM-1024 + HQC-256`) P2P identity.
+/// Ephemeral per-session NIST Level 5 (`ML-KEM-1024`) P2P identity.
 struct PqP2pIdentity {
     mlkem_dk: DecapsulationKey<MlKem1024>,
-    hqc_dk: hqc256::DecapsulationKey,
     public_ek: Vec<u8>,
 }
 
 impl PqP2pIdentity {
     fn generate() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let mut mlkem_seed = [0u8; 64];
-        let mut hqc_seed = [0u8; 32];
         getrandom::fill(&mut mlkem_seed).map_err(|e| format!("PQ P2P RNG failed: {e}"))?;
-        getrandom::fill(&mut hqc_seed).map_err(|e| format!("PQ P2P RNG failed: {e}"))?;
 
         let seed_arr: ml_kem::Seed = mlkem_seed.into();
         let mlkem_dk = DecapsulationKey::<MlKem1024>::from_seed(seed_arr);
         let mlkem_ek = mlkem_dk.encapsulation_key().to_bytes();
-        let (hqc_ek, hqc_dk) = hqc256::generate_key_deterministic(&hqc_seed);
         mlkem_seed.zeroize();
-        hqc_seed.zeroize();
-
-        let mut public_ek = Vec::with_capacity(P2P_HYBRID_EK_LEN);
-        public_ek.extend_from_slice(mlkem_ek.as_slice());
-        public_ek.extend_from_slice(hqc_ek.as_ref());
 
         Ok(Self {
             mlkem_dk,
-            hqc_dk,
-            public_ek,
+            public_ek: mlkem_ek.as_slice().to_vec(),
         })
     }
 
@@ -84,21 +69,18 @@ impl PqP2pIdentity {
 
     fn derive_cascade_keys(
         ss_mlkem: &[u8],
-        ss_hqc: &[u8],
-        hybrid_ct: &[u8],
+        kem_ct: &[u8],
     ) -> ([u8; 32], [u8; 32], [u8; 12]) {
         let mut s3 = Sha3_512::new();
-        s3.update(b"SKERV_P2P_STEM_SHA3_V2");
+        s3.update(b"SKERV_P2P_STEM_SHA3_V3");
         s3.update(ss_mlkem);
-        s3.update(ss_hqc);
-        s3.update(hybrid_ct);
+        s3.update(kem_ct);
         let mut s3_out = s3.finalize();
 
         let mut b3 = blake3::Hasher::new();
-        b3.update(b"SKERV_P2P_STEM_B3_V2");
+        b3.update(b"SKERV_P2P_STEM_B3_V3");
         b3.update(ss_mlkem);
-        b3.update(ss_hqc);
-        b3.update(hybrid_ct);
+        b3.update(kem_ct);
         let mut b3_out = *b3.finalize().as_bytes();
 
         let mut master = [0u8; 64];
@@ -129,42 +111,26 @@ impl PqP2pIdentity {
         remote_ek_bytes: &[u8],
         tx: &Transaction,
     ) -> Result<(Vec<u8>, [u8; 24], Vec<u8>), String> {
-        if remote_ek_bytes.len() != P2P_HYBRID_EK_LEN {
-            return Err("invalid remote hybrid PQ ek length".into());
+        if remote_ek_bytes.len() != P2P_MLKEM1024_EK_LEN {
+            return Err("invalid remote ML-KEM-1024 ek length".into());
         }
-        // Family 1: ML-KEM-1024 (Lattices)
-        let ek_arr: ml_kem::Key<EncapsulationKey<MlKem1024>> = remote_ek_bytes[..P2P_MLKEM1024_EK_LEN]
+        let ek_arr: ml_kem::Key<EncapsulationKey<MlKem1024>> = remote_ek_bytes
             .try_into()
             .map_err(|_| "invalid remote ML-KEM-1024 ek".to_string())?;
         let mlkem_ek = EncapsulationKey::<MlKem1024>::new(&ek_arr)
             .map_err(|_| "malformed remote ML-KEM-1024 ek".to_string())?;
         let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate();
 
-        // Family 2: HQC-256 (Quasi-Cyclic Codes)
-        let hqc_ek = hqc256::EncapsulationKey::try_from(&remote_ek_bytes[P2P_MLKEM1024_EK_LEN..])
-            .map_err(|_| "malformed remote HQC-256 ek".to_string())?;
-        let mut hqc_msg = [0u8; hqc256::MESSAGE_SIZE];
-        let mut hqc_salt = [0u8; 16];
-        getrandom::fill(&mut hqc_msg).map_err(|_| "RNG failed".to_string())?;
-        getrandom::fill(&mut hqc_salt).map_err(|_| "RNG failed".to_string())?;
-        let (hqc_ct, ss_hqc) = hqc_ek
-            .encapsulate_deterministic(&hqc_msg, &hqc_salt)
-            .map_err(|_| "HQC-256 encaps failed".to_string())?;
-        hqc_msg.zeroize();
-        hqc_salt.zeroize();
-
-        let mut hybrid_ct = Vec::with_capacity(P2P_HYBRID_CT_LEN);
-        hybrid_ct.extend_from_slice(mlkem_ct.as_slice());
-        hybrid_ct.extend_from_slice(hqc_ct.as_ref());
+        let kem_ct = mlkem_ct.as_slice().to_vec();
 
         let (mut k_aes, mut k_chacha, aes_mask) =
-            Self::derive_cascade_keys(ss_mlkem.as_ref(), ss_hqc.as_ref(), &hybrid_ct);
+            Self::derive_cascade_keys(ss_mlkem.as_ref(), &kem_ct);
         let mut nonce = [0u8; 24];
         getrandom::fill(&mut nonce).map_err(|_| "RNG failed".to_string())?;
 
         let plain = bincode::serde::encode_to_vec(tx, bincode::config::standard())
             .map_err(|e| e.to_string())?;
-        let aad = pq_stem_aad(magic, &hybrid_ct);
+        let aad = pq_stem_aad(magic, &kem_ct);
 
         let mut aes_nonce = [0u8; 12];
         for i in 0..12 {
@@ -195,7 +161,7 @@ impl PqP2pIdentity {
 
         k_aes.zeroize();
         k_chacha.zeroize();
-        Ok((hybrid_ct, nonce, encrypted))
+        Ok((kem_ct, nonce, encrypted))
     }
 
     fn open_stem_tx(
@@ -205,20 +171,16 @@ impl PqP2pIdentity {
         aead_nonce: [u8; 24],
         encrypted_tx: &[u8],
     ) -> Result<Transaction, String> {
-        if kem_ct.len() != P2P_HYBRID_CT_LEN || encrypted_tx.len() > MAX_WIRE_MESSAGE_SIZE {
-            return Err("invalid hybrid PQ stem envelope size".into());
+        if kem_ct.len() != P2P_MLKEM1024_CT_LEN || encrypted_tx.len() > MAX_WIRE_MESSAGE_SIZE {
+            return Err("invalid ML-KEM-1024 PQ stem envelope size".into());
         }
-        let ct_arr: Ciphertext<MlKem1024> = kem_ct[..P2P_MLKEM1024_CT_LEN]
+        let ct_arr: Ciphertext<MlKem1024> = kem_ct
             .try_into()
             .map_err(|_| "invalid ML-KEM-1024 ct".to_string())?;
         let ss_mlkem = self.mlkem_dk.decapsulate(&ct_arr);
 
-        let hqc_ct = hqc256::Ciphertext::try_from(&kem_ct[P2P_MLKEM1024_CT_LEN..])
-            .map_err(|_| "invalid HQC-256 ct".to_string())?;
-        let ss_hqc = self.hqc_dk.decapsulate(&hqc_ct);
-
         let (mut k_aes, mut k_chacha, aes_mask) =
-            Self::derive_cascade_keys(ss_mlkem.as_ref(), ss_hqc.as_ref(), kem_ct);
+            Self::derive_cascade_keys(ss_mlkem.as_ref(), kem_ct);
         let aad = pq_stem_aad(magic, kem_ct);
 
         let chacha =
@@ -838,7 +800,7 @@ impl SkervNetwork {
                             );
                             return;
                         }
-                        if kem_ek.len() == P2P_HYBRID_EK_LEN {
+                        if kem_ek.len() == P2P_MLKEM1024_EK_LEN {
                             self.peer_pq_eks.insert(peer, kem_ek);
                             let _ = self.swarm.behaviour_mut().sync.send_response(
                                 channel,
@@ -956,9 +918,9 @@ impl SkervNetwork {
                 request_response::Message::Response { response, .. } => match response {
                     SyncResponse::StemAck => {}
                     SyncResponse::PqKeyAck { kem_ek } => {
-                        if kem_ek.len() == P2P_HYBRID_EK_LEN {
+                        if kem_ek.len() == P2P_MLKEM1024_EK_LEN {
                             self.peer_pq_eks.insert(peer, kem_ek);
-                            debug!(peer = %peer, "Established Hybrid ML-KEM-1024 + HQC-256 P2P stem channel");
+                            debug!(peer = %peer, "Established ML-KEM-1024 P2P stem channel");
                         } else {
                             self.apply_penalty(peer, 25, "invalid PqKeyAck hybrid ek length");
                         }
@@ -1086,15 +1048,15 @@ mod tests {
     }
 
     #[test]
-    fn test_hybrid_mlkem1024_hqc256_p2p_stem_envelope_roundtrip_and_tamper() {
+    fn test_mlkem1024_p2p_stem_envelope_roundtrip_and_tamper() {
         let bob = PqP2pIdentity::generate().unwrap();
         let bob_ek = bob.public_ek_bytes();
-        assert_eq!(bob_ek.len(), P2P_HYBRID_EK_LEN);
+        assert_eq!(bob_ek.len(), P2P_MLKEM1024_EK_LEN);
 
         let empty_out = StealthOutputData {
             commitment: Hash([7u8; 32]),
             view_tag: 9,
-            kem_ciphertext: vec![1u8; P2P_HYBRID_CT_LEN],
+            kem_ciphertext: vec![1u8; P2P_MLKEM1024_CT_LEN],
             aead_nonce: [2u8; 24],
             encrypted_note: vec![3u8; 144],
         };

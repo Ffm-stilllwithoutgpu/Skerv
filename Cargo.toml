@@ -28,7 +28,6 @@ skerv-net = { path = "crates/skerv-net" }
 blake3 = { version = "1.8", features = ["serde", "zeroize"] }
 sha3 = { version = "0.12", features = ["zeroize"] }
 ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
-hqc-kem = "0.1.0-rc.2"
 aes-gcm-siv = { version = "0.12", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 argon2 = { version = "0.6", features = ["zeroize"] }

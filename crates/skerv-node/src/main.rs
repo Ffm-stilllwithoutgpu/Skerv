@@ -35,7 +35,7 @@ use skerv_core::{
 };
 use skerv_crypto::{
     hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
-    StealthAddress, TxPublicInputs, HYBRID_KEM_CT_LEN, NOTE_CIPHERTEXT_FIXED_LEN,
+    StealthAddress, TxPublicInputs, MLKEM1024_CT_LEN, NOTE_CIPHERTEXT_FIXED_LEN,
 };
 use skerv_net::{
     Multiaddr, NetCommand, NetConfig, NetEvent, PeerId, SkervNetwork, SyncRequest, SyncResponse,
@@ -367,9 +367,9 @@ impl ChainState {
             return Err("duplicate output commitments in transaction".into());
         }
         for (i, out) in tx.outputs.iter().enumerate() {
-            if out.kem_ciphertext.len() != HYBRID_KEM_CT_LEN {
+            if out.kem_ciphertext.len() != MLKEM1024_CT_LEN {
                 return Err(format!(
-                    "output {i} has invalid hybrid ML-KEM-1024+HQC-256 ciphertext length {}",
+                    "output {i} has invalid ML-KEM-1024 ciphertext length {}",
                     out.kem_ciphertext.len()
                 ));
             }
@@ -466,7 +466,7 @@ impl ChainState {
         let uniform_fee = self.next_uniform_fee();
 
         let mut selected_txs = Vec::new();
-        let mut running_size = 20_000usize; // Conservative headroom for hybrid ML-KEM-1024+HQC-256 coinbase
+        let mut running_size = 4_096usize; // Conservative headroom for ML-KEM-1024 coinbase
         let mut temp_ms = self.mutator_set.clone();
         let mut block_spent_nfs: HashSet<Hash> = HashSet::new();
 
@@ -651,7 +651,7 @@ impl ChainState {
             let Some(ref cb_out) = block.coinbase.output else {
                 return Err("missing coinbase stealth output".into());
             };
-            if cb_out.kem_ciphertext.len() != HYBRID_KEM_CT_LEN
+            if cb_out.kem_ciphertext.len() != MLKEM1024_CT_LEN
                 || cb_out.encrypted_note.len() != NOTE_CIPHERTEXT_FIXED_LEN
             {
                 return Err("invalid coinbase stealth output shape".into());
@@ -864,7 +864,7 @@ impl ChainState {
             let Some(ref cb_out) = block.coinbase.output else {
                 return Err("side block missing coinbase stealth output".into());
             };
-            if cb_out.kem_ciphertext.len() != HYBRID_KEM_CT_LEN
+            if cb_out.kem_ciphertext.len() != MLKEM1024_CT_LEN
                 || cb_out.encrypted_note.len() != NOTE_CIPHERTEXT_FIXED_LEN
             {
                 return Err("side block invalid coinbase stealth output shape".into());
