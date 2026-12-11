@@ -1,17 +1,9 @@
-//! `skrv-miner` — Production CPU-Only RandomX Miner for Skerv (SKRV).
-//!
-//! Features:
-//! - Upstream C++ RandomX (`Light` 256 MiB mode by default; `--fast` 2.1 GiB dataset option).
-//! - Cryptographically randomized starting nonces (prevents duplicate work across miners).
-//! - Authenticated RPC (`--rpc-cookie` / `--rpc-token` / `SKERV_RPC_TOKEN`) AND
-//!   zero-TCP Unix Domain Socket support (`--rpc-unix`).
-//! - Live template watcher: aborts stale work within 3 seconds whenever a new tip arrives,
-//!   new transactions enter the mempool, or 30 seconds elapse (keeping ASERT/MTP timestamps fresh).
+//! `skrv-miner` — Skerv (SKRV) CPU RandomX miner.
 
 use clap::Parser;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
-use skerv_core::{Block, Hash};
+use skerv_core::{default_data_dir, Block, Hash};
 use skerv_pow::{PowMode, RandomXEngine};
 use std::path::PathBuf;
 use std::sync::{
@@ -19,47 +11,50 @@ use std::sync::{
     Arc,
 };
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const MAX_TEMPLATE_AGE_SECS: u64 = 30;
 
 #[derive(Parser, Debug)]
-#[command(name = "skrv-miner", about = "Skerv (SKRV) CPU Proof-of-Work miner")]
+#[command(name = "skrv-miner", version, about = "Skerv (SKRV) CPU RandomX miner")]
 struct Args {
-    /// Local skrvd RPC URL (default 127.0.0.1; ignored when --rpc-unix is set).
+    /// Local skrvd RPC URL (ignored when --rpc-unix is set).
     #[arg(long, default_value = "http://127.0.0.1:19472")]
     rpc: String,
 
-    /// Optional Unix Domain Socket path for zero-TCP local RPC.
+    /// Unix socket path for local RPC.
     #[arg(long)]
     rpc_unix: Option<PathBuf>,
 
-    /// Path to skrvd's `.rpc_cookie` authentication file.
-    #[arg(long, default_value = "./skerv-data/.rpc_cookie")]
-    rpc_cookie: PathBuf,
+    /// Path to skrvd's .rpc_cookie file (default: <data-dir>/.rpc_cookie).
+    #[arg(long)]
+    rpc_cookie: Option<PathBuf>,
 
-    /// Explicit RPC bearer token (overrides `--rpc-cookie`; or set SKERV_RPC_TOKEN env var).
+    /// Explicit RPC bearer token (overrides --rpc-cookie).
     #[arg(long, env = "SKERV_RPC_TOKEN")]
     rpc_token: Option<String>,
 
-    /// Miner NIST Level 5 stealth receiving address (`skrv1...`).
+    /// Miner receiving address (`skrv1...`).
     #[arg(long)]
-    address: String,
+    address: Option<String>,
+
+    /// Read miner receiving address from a file (default fallback: <data-dir>/miner.address).
+    #[arg(long)]
+    address_file: Option<PathBuf>,
 
     /// Number of CPU mining threads.
     #[arg(long, default_value_t = 2)]
     threads: usize,
 
-    /// Use RandomX Fast mode (~2.1 GiB RAM) for maximum hashrate on dedicated machines.
-    /// Default is Light mode (~256 MiB RAM) so any PC or small VPS can mine out of the box.
+    /// Use RandomX Fast mode (~2.1 GiB RAM; default is Light mode ~256 MiB RAM).
     #[arg(long, default_value_t = false)]
     fast: bool,
 
-    /// Explicitly select RandomX Light mode (~256 MiB RAM; now the default).
+    /// Explicitly select RandomX Light mode (~256 MiB RAM; default).
     #[arg(long, default_value_t = false, hide = true)]
     light: bool,
 
-    /// Optional maximum number of blocks to mine before exiting (0 = infinite).
+    /// Stop after mining this many blocks (0 = run continuously).
     #[arg(long, default_value_t = 0)]
     max_blocks: u64,
 }
@@ -91,14 +86,44 @@ fn random_nonce_offset() -> anyhow::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
+fn resolve_miner_address(args: &Args) -> anyhow::Result<String> {
+    if let Some(ref addr) = args.address {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let path = args
+        .address_file
+        .clone()
+        .unwrap_or_else(|| default_data_dir().join("miner.address"));
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("miner address file {} is empty", path.display());
+            }
+            Ok(trimmed.to_string())
+        }
+        Err(e) => anyhow::bail!(
+            "no miner address provided: pass --address <ADDR>, --address-file <PATH>, or save your address to {} ({e})",
+            path.display()
+        ),
+    }
+}
+
 fn load_rpc_token(args: &Args) -> anyhow::Result<String> {
     if let Some(ref t) = args.rpc_token {
         return Ok(t.trim().to_string());
     }
-    let raw = std::fs::read_to_string(&args.rpc_cookie).map_err(|e| {
+    let cookie_path = args
+        .rpc_cookie
+        .clone()
+        .unwrap_or_else(|| default_data_dir().join(".rpc_cookie"));
+    let raw = std::fs::read_to_string(&cookie_path).map_err(|e| {
         anyhow::anyhow!(
-            "failed to read RPC cookie at {} ({e}); pass --rpc-cookie or --rpc-token",
-            args.rpc_cookie.display()
+            "failed to read RPC cookie at {} ({e}); start skrvd or pass --rpc-cookie / --rpc-token",
+            cookie_path.display()
         )
     })?;
     Ok(raw.trim().to_string())
@@ -142,6 +167,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    let miner_address = resolve_miner_address(&args)?;
     let mut token = loop {
         match load_rpc_token(&args) {
             Ok(t) => break t,
@@ -165,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
         unix_socket = ?args.rpc_unix,
         threads = args.threads,
         mode = ?pow_mode,
-        "Starting authenticated Skerv RandomX CPU miner"
+        "Starting RandomX CPU miner"
     );
 
     loop {
@@ -176,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
 
         let resp = match client
             .post(format!("{rpc_base}/get_block_template"))
-            .json(&serde_json::json!({ "miner_address": args.address }))
+            .json(&serde_json::json!({ "miner_address": miner_address }))
             .send()
             .await
         {
@@ -232,7 +258,20 @@ async fn main() -> anyhow::Result<()> {
             && template.serialized_size().saturating_add(131_072) < skerv_core::MAX_BLOCK_SIZE;
         let target = template.header.target;
         let eng_warm = Arc::clone(&engine);
-        let _ = tokio::task::spawn_blocking(move || eng_warm.ensure_seed(seed_key)).await;
+        match tokio::task::spawn_blocking(move || eng_warm.ensure_seed(seed_key)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                error!(
+                    mode = ?pow_mode,
+                    "RandomX initialization failed: {e}. If using --fast without ~2.5 GiB free RAM, restart without --fast for Light mode (256 MiB)."
+                );
+                anyhow::bail!("RandomX initialization failed: {e}");
+            }
+            Err(e) => {
+                error!("RandomX init task panicked: {e}");
+                anyhow::bail!("RandomX init task failed: {e}");
+            }
+        }
 
         info!(
             height,
@@ -304,8 +343,12 @@ async fn main() -> anyhow::Result<()> {
             let start_nonce = base_nonce.wrapping_add(tid as u64);
 
             handles.push(tokio::task::spawn_blocking(move || {
-                let Ok(worker) = eng.try_create_worker(seed_key) else {
-                    return None;
+                let worker = match eng.try_create_worker(seed_key) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        error!(thread = tid, "Failed to create RandomX worker: {e}");
+                        return None;
+                    }
                 };
                 let mut nonce = start_nonce;
                 while !flag.load(Ordering::Relaxed) {

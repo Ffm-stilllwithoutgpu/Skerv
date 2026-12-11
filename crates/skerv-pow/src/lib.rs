@@ -1,12 +1,8 @@
-//! Skerv Production RandomX Proof-of-Work Engine (powered by upstream C++ RandomX via `randomx-rs`).
+//! Skerv RandomX Proof-of-Work engine (`randomx-rs`).
 //!
-//! - Domain-separated seed: `BLAKE3("SKERV_MAINNET_RANDOMX_V1" || seed_block_hash)`
-//!   (prevents cross-mining from Monero / NiceHash farms).
-//! - Epoch length: 2,048 blocks (~2.84 days) with a 64-block lag to avoid dataset rebuilds
-//!   during shallow chain reorganizations.
-//! - **2-Epoch LRU Cache (`Light` mode)**: retains both current and previous RandomX caches
-//!   simultaneously (~512 MiB total) so fork/boundary blocks can never thrash the node cache.
-//! - `Fast` mode (~2.1 GiB full dataset): dedicated to `skrv-miner` for maximum CPU hashrate.
+//! - Domain-separated seed: `BLAKE3("SKERV_MAINNET_RANDOMX_V1" || seed_block_hash)`.
+//! - Epoch length: 2,048 blocks with a 64-block lag.
+//! - 2-epoch LRU cache in `Light` mode (~512 MiB) and 1-epoch dataset in `Fast` mode (~2.1 GiB).
 
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use skerv_core::{BlockHeader, Hash, Network, RANDOMX_EPOCH_BLOCKS, RANDOMX_EPOCH_LAG};
@@ -181,9 +177,9 @@ impl RandomXEngine {
         Ok(ep)
     }
 
-    /// Ensure `seed_key` is warm in the LRU cache.
-    pub fn ensure_seed(&self, seed_key: Hash) {
-        let _ = self.try_get_or_init_epoch(seed_key);
+    /// Ensure `seed_key` is warm in the LRU cache, returning an error if allocation fails (e.g. OOM).
+    pub fn ensure_seed(&self, seed_key: Hash) -> Result<(), String> {
+        self.try_get_or_init_epoch(seed_key).map(|_| ())
     }
 
     /// Spawn a dedicated thread-local `RandomXWorker` bound to `seed_key`'s cache/dataset.

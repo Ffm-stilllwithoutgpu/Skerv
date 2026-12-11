@@ -19,5 +19,6 @@ rand.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 bincode.workspace = true
+bs58.workspace = true
 hex.workspace = true
 thiserror.workspace = true

@@ -1,14 +1,11 @@
-//! NIST Level 5 Post-Quantum Stealth Cryptography (Defense-in-Depth):
+//! Post-quantum stealth addressing and note encryption:
 //!
-//! 1. **FIPS 203 `ML-KEM-1024`** (NIST Level 5 Module-LWE Lattices — `1,568 B` EK / `1,568 B` CT)
-//! 2. **Dual-Hash Key Combiner**:
-//!    - **`BLAKE3-256`** (ARX Tree Hash) + **`SHA3-512`** (NIST FIPS 202 Keccak Sponge, 512-bit)
-//! 3. **Cascaded Dual-AEAD Note Encryption (Constant 144-Byte On-Chain Ciphertext)**:
-//!    - Inner: **`AES-256-GCM-SIV`** (RFC 8452, 14-round SPN, Nonce-Misuse Resistant, key from SHA3-512)
-//!    - Outer: **`XChaCha20-Poly1305`** (20-round ARX, 192-bit Nonce, independent key from BLAKE3-256)
-//!    - Both layers authenticate explicit AAD binding `(commitment || view_tag || mlkem_ct)`.
-//! 4. **Air-Gapped Cold-Storage Watch-Only Keys (`StealthViewKeys`)**:
-//!    - Exports `(mlkem_seed || spend_root_hash)` without ever exposing `spend_secret`.
+//! 1. FIPS 203 `ML-KEM-1024` encapsulation (`1,568 B` public key / `1,568 B` ciphertext).
+//! 2. Key derivation combining `BLAKE3-256` and `SHA3-512` over `(shared_secret || ciphertext)`.
+//! 3. Fixed 144-byte note encryption: `AES-256-GCM-SIV` inside `XChaCha20-Poly1305` with AAD
+//!    binding `(commitment || view_tag || kem_ciphertext)`.
+//! 4. Watch-only scanning keys (`StealthViewKeys`) exporting `(mlkem_seed || spend_root_hash)`
+//!    without `spend_secret`.
 
 use crate::zk_primitives::{
     bytes_to_canonical_word, hash_to_word, word_to_hash, zk_note_commitment, zk_owner_pk,
@@ -87,17 +84,9 @@ impl NotePlaintext {
     }
 }
 
-/// Dual-hash shared-secret combiner fusing BOTH `BLAKE3-256` and `SHA3-512`
-/// over `(ss_mlkem || ct_mlkem)`.
-///
-/// Produces independent 64-byte master secret material (zeroized on drop):
-/// - `k_aes256` (32 bytes, SHA3-512 domain)
-/// - `k_xchacha20` (32 bytes, BLAKE3-256 domain)
-/// - `aes_nonce_mask` (12 bytes)
-/// - `view_tag` (1 byte, bound to ML-KEM-1024 + SHA3-512 & BLAKE3)
-/// - `one_time_salt` (32-byte canonical Miden Word)
+/// Derived symmetric keys and stealth metadata from `(ss_mlkem || ct_mlkem)`.
 #[derive(Zeroize, ZeroizeOnDrop)]
-struct HybridDerivedKeys {
+struct DerivedOutputKeys {
     k_aes256: [u8; 32],
     k_xchacha20: [u8; 32],
     aes_nonce_mask: [u8; 12],
@@ -108,23 +97,22 @@ struct HybridDerivedKeys {
 fn combine_kem_secrets(
     ss_mlkem: &[u8],
     ct_mlkem: &[u8],
-) -> HybridDerivedKeys {
-    // 1. SHA3-512 (NIST FIPS 202 Keccak Sponge — 512-bit digest)
+) -> DerivedOutputKeys {
+    // 1. SHA3-512 (NIST FIPS 202)
     let mut sha3_h = Sha3_512::new();
     sha3_h.update(b"SKERV_MLKEM1024_SHA3_512_V4");
     sha3_h.update(ss_mlkem);
     sha3_h.update(ct_mlkem);
     let mut sha3_digest = sha3_h.finalize();
 
-    // 2. BLAKE3-256 (ARX Tree Hash — independent hash family)
+    // 2. BLAKE3-256
     let mut b3_h = blake3::Hasher::new();
     b3_h.update(b"SKERV_MLKEM1024_BLAKE3_V4");
     b3_h.update(ss_mlkem);
     b3_h.update(ct_mlkem);
     let mut b3_digest = *b3_h.finalize().as_bytes();
 
-    // Fuse both digests via XOR + independent domain separations so breaking either
-    // hash function alone yields zero key recovery!
+    // Combine both digests before deriving per-layer keys.
     let mut master = [0u8; 64];
     for i in 0..32 {
         master[i] = sha3_digest[i] ^ b3_digest[i];
@@ -161,7 +149,7 @@ fn combine_kem_secrets(
     aes_out.zeroize();
     salt_b3.zeroize();
 
-    HybridDerivedKeys {
+    DerivedOutputKeys {
         k_aes256,
         k_xchacha20,
         aes_nonce_mask,
@@ -170,7 +158,7 @@ fn combine_kem_secrets(
     }
 }
 
-/// Build explicit Dual-Hash AEAD Associated Data binding `(commitment || view_tag || hybrid_kem_ct)`.
+/// Build AEAD associated data binding `(commitment || view_tag || kem_ciphertext)`.
 fn note_aead_aad(commitment: &Hash, view_tag: u8, kem_ciphertext: &[u8]) -> [u8; 64] {
     let mut b3 = blake3::Hasher::new();
     b3.update(b"SKERV_NOTE_AAD_B3_V3");
@@ -208,7 +196,7 @@ fn address_checksum(body: &[u8]) -> [u8; 8] {
     out
 }
 
-/// Public NIST Level 5 ML-KEM-1024 Stealth Address (never written on-chain).
+/// Public ML-KEM-1024 stealth receiving address (`skrv1...`, Base58-encoded).
 /// Contains `ML-KEM-1024 EK (1,568 B)` and canonical `spend_root (32 B)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StealthAddress {
@@ -219,20 +207,25 @@ pub struct StealthAddress {
 }
 
 impl StealthAddress {
-    /// Encode as a human-readable `skrv1...` string with 8-byte dual-hash (`BLAKE3 || SHA3`) checksum.
+    /// Encode as a Base58 `skrv1...` string with an 8-byte checksum (`BLAKE3 || SHA3`).
     pub fn encode(&self) -> String {
         let mut payload = Vec::with_capacity(MLKEM1024_EK_LEN + 32 + 8);
         payload.extend_from_slice(&self.kem_ek_bytes);
         payload.extend_from_slice(self.spend_root_hash.as_bytes());
         let chk = address_checksum(&payload);
         payload.extend_from_slice(&chk);
-        format!("skrv1{}", hex::encode(payload))
+        format!("skrv1{}", bs58::encode(&payload).into_string())
     }
 
-    /// Decode a `skrv1...` address string and verify its 8-byte dual-hash checksum and canonical spend root.
+    /// Decode a Base58 `skrv1...` address and verify its 8-byte checksum and canonical spend root.
     pub fn decode(s: &str) -> Result<Self, StealthError> {
-        let hex_part = s.strip_prefix("skrv1").ok_or(StealthError::InvalidAddress)?;
-        let bytes = hex::decode(hex_part).map_err(|_| StealthError::InvalidAddress)?;
+        let b58_part = s
+            .trim()
+            .strip_prefix("skrv1")
+            .ok_or(StealthError::InvalidAddress)?;
+        let bytes = bs58::decode(b58_part)
+            .into_vec()
+            .map_err(|_| StealthError::InvalidAddress)?;
         if bytes.len() != MLKEM1024_EK_LEN + 32 + 8 {
             return Err(StealthError::InvalidAddress);
         }
@@ -355,10 +348,10 @@ impl StealthAddress {
     }
 }
 
-/// Air-gapped Cold-Storage Watch-Only Key (`skrvview1...`).
+/// Watch-only scanning key (`skrvview1...`, Base58-encoded).
 ///
-/// Contains ONLY the deterministic `mlkem_seed` and public `spend_root_hash`.
-/// Can detect and decrypt all incoming funds online while keeping `spend_secret` 100% air-gapped!
+/// Contains `mlkem_seed` and public `spend_root_hash` without `spend_secret`.
+/// Allows detecting incoming outputs without spending capability.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct StealthViewKeys {
     mlkem_seed: [u8; 64],
@@ -373,28 +366,37 @@ impl StealthViewKeys {
         payload.extend_from_slice(self.spend_root_hash.as_bytes());
         let chk = address_checksum(&payload);
         payload.extend_from_slice(&chk);
-        format!("skrvview1{}", hex::encode(payload))
+        let encoded = format!("skrvview1{}", bs58::encode(&payload).into_string());
+        payload.zeroize();
+        encoded
     }
 
     pub fn decode(s: &str) -> Result<Self, StealthError> {
-        let hex_part = s
+        let b58_part = s
+            .trim()
             .strip_prefix("skrvview1")
             .ok_or(StealthError::InvalidViewKey)?;
-        let bytes = hex::decode(hex_part).map_err(|_| StealthError::InvalidViewKey)?;
+        let mut bytes = bs58::decode(b58_part)
+            .into_vec()
+            .map_err(|_| StealthError::InvalidViewKey)?;
         if bytes.len() != 64 + 32 + 8 {
+            bytes.zeroize();
             return Err(StealthError::InvalidViewKey);
         }
         let body = &bytes[..96];
         let chk = &bytes[96..];
         if chk != address_checksum(body) {
+            bytes.zeroize();
             return Err(StealthError::InvalidViewKey);
         }
         let mut mlkem_seed = [0u8; 64];
         mlkem_seed.copy_from_slice(&body[..64]);
         let mut sr = [0u8; 32];
         sr.copy_from_slice(&body[64..96]);
+        bytes.zeroize();
         let spend_root_hash = Hash(sr);
         if hash_to_word(&spend_root_hash).is_none() {
+            mlkem_seed.zeroize();
             return Err(StealthError::InvalidViewKey);
         }
         Ok(Self {
@@ -618,12 +620,12 @@ impl StealthWalletKeys {
         self.spend_secret
     }
 
-    /// Derive the public Hybrid NIST Level 5 `StealthAddress` for receiving funds.
+    /// Derive the public ML-KEM-1024 `StealthAddress` for receiving funds.
     pub fn public_address(&self) -> StealthAddress {
         self.view_keys().public_address()
     }
 
-    /// Scan a stealth output using ML-KEM-1024 + Cascaded Dual-AEAD.
+    /// Scan a stealth output and decrypt the note if addressed to this wallet.
     pub fn try_scan_output(
         &self,
         output: &StealthOutputData,
@@ -673,7 +675,7 @@ mod tests {
         assert_eq!(recovered.0.unlock_height, 120);
         assert_eq!(recovered.0.randomness, sent_note.randomness);
 
-        // Air-gapped View-Only key scans identical note without spend_secret!
+        // Watch-only key scans identical note without spend_secret
         let vk_str = bob.view_keys().encode();
         let vk = StealthViewKeys::decode(&vk_str).expect("view key decode");
         assert_eq!(vk.public_address(), bob_addr);
@@ -779,29 +781,18 @@ mod tests {
     }
 
     #[test]
-    fn test_real_crypto_speed_and_size_benchmarks() {
-        use std::time::Instant;
-        let t0 = Instant::now();
+    fn test_stealth_roundtrip_and_base58_size() {
         let bob = StealthWalletKeys::from_master_seed(b"bench-bob-seed-material-32bytes!");
         let bob_addr = bob.public_address();
+        let encoded = bob_addr.encode();
+        assert!(encoded.starts_with("skrv1"));
+        assert!(encoded.len() < 2_300);
+        assert_eq!(StealthAddress::decode(&encoded).unwrap(), bob_addr);
+
         let scanner = bob.scanner();
-        let keygen_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-        let t1 = Instant::now();
         let (output, _, _) = bob_addr.create_stealth_output(123_456_789, 100).unwrap();
-        let encaps_ms = t1.elapsed().as_secs_f64() * 1000.0;
-
-        let t2 = Instant::now();
-        let found = scanner.try_scan_output(&output).unwrap().is_some();
-        let decaps_ms = t2.elapsed().as_secs_f64() * 1000.0;
-        assert!(found);
-
-        println!("=== SKERV REAL CRYPTO BENCHMARKS ===");
-        println!("ML-KEM-1024 Address Size: {} bytes (ML-KEM-1024 1568B + spend_root 32B + chk 8B)", bob_addr.encode().len() / 2);
-        println!("ML-KEM-1024 CT Size:      {} bytes", output.kem_ciphertext.len());
-        println!("Dual-AEAD Note Size:      {} bytes (AES-256-GCM-SIV + XChaCha20-Poly1305)", output.encrypted_note.len());
-        println!("KeyGen+Scanner Init:      {keygen_ms:.2} ms");
-        println!("Encaps+AEAD:              {encaps_ms:.2} ms");
-        println!("Decaps+AEAD:              {decaps_ms:.2} ms");
+        assert_eq!(output.kem_ciphertext.len(), MLKEM1024_CT_LEN);
+        assert_eq!(output.encrypted_note.len(), NOTE_CIPHERTEXT_FIXED_LEN);
+        assert!(scanner.try_scan_output(&output).unwrap().is_some());
     }
 }

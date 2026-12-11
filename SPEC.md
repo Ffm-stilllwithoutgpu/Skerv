@@ -1,80 +1,66 @@
-# Skerv (SKRV) Protocol Specification v1.0 (FROZEN)
+# Skerv (SKRV) Protocol Specification
 
-## 1. Identity & Network Constants
+## 1. Constants & Network Parameters
 
 | Parameter | Value |
 |---|---|
 | Name / Ticker | Skerv / SKRV |
-| Protocol / RPC / DB Schema Version | `1` / `1` / `1` (exposed in `/status` and enforced in `redb`) |
-| Atomic Units | `1 SKRV = 100,000,000` atomic units (`10^8`, 8 decimal places) |
-| Binaries | `skrvd` (node), `skrv-miner` (miner), `skrv-cli` (wallet) |
+| Protocol / RPC / DB Schema Version | `1` / `1` / `1` (reported by `/status`, checked in `redb`) |
+| Atomic Units | `1 SKRV = 100,000,000` atomic units (`10^8`) |
 | Network Magic | Mainnet: `0x53 0x4B 0x52 0x56` (`SKRV`), Testnet: `0x53 0x4B 0x56 0x54` (`SKVT`) |
-| Default Ports | Mainnet P2P: `19471`, RPC: `127.0.0.1:19472` (Testnet: `29471` / `29472`) or `--rpc-unix` (mode `0600`) |
-| Genesis Block (Height 0) | `0 SKRV` reward, 0% pre-mine, timestamp `1796980800` (`2026-12-11 09:20:00 UTC`) |
+| Default Ports | Mainnet: P2P `19471`, RPC `127.0.0.1:19472`; Testnet: `29471`, `29472` |
+| Genesis (Height 0) | `0 SKRV` reward, timestamp `1796980800` (`2026-12-11 09:20:00 UTC`) |
 
-## 2. Monetary Policy & Uniform Dynamic Fee Engine
+## 2. Supply & Dynamic Fee Band
 
-- **Exact Final Supply**: `20,999,999.86350000 SKRV` (`2,099,999,986,350,000` atomic units), computed strictly via `u64` integer right-shifts (`>> 1`).
-- **Emission Schedule**:
-  - Initial block subsidy (height 1): `10.00000000 SKRV` (`1,000,000,000` atomic units).
-  - Halving interval: every `1,050,000` blocks (~3.99 years at 120s block target).
-  - Active emission eras: `30` (~119.78 years), after which block subsidy is `0` and security is funded exclusively by transaction fees forever.
-- **Cryptographic Coinbase Verification**:
-  - Every coinbase carries its unlinkable one-time `owner_pk` and blinding `randomness`; nodes strictly verify `output.commitment == zk_note_commitment(expected_reward, height + COINBASE_MATURITY, owner_pk, randomness)` and forbid outputs on zero-reward blocks, preventing hidden coinbase inflation while preserving 100% miner stealth unlinkability.
-- **Dynamic Fee Floor & Tight Congestion-Safe Band**:
-  - Mandatory fee floor: `0.00001 SKRV` (`1,000` atomic units).
-  - Target block size: `2 MiB`; strict max block size: `4 MiB`.
-  - Block uniform fee adjusts by at most `+/- 12.5%` per block based on previous block size relative to the 2 MiB target, clamped between `FEE_FLOOR` and `EXACT_MAX_SUPPLY / 1000`.
-  - Transactions in block `H` must pay a fee within `[uniform_fee, 2 * uniform_fee]`. Wallets pay `uniform_fee` (`0.00001 SKRV` under normal load), keeping fees uniform while preventing mempool transactions from being orphaned by downward fee ticks after congestion spikes.
-- **100-Slot FIFO Fee Ring Buffer**:
-  - Fees collected in block `H` are NOT paid to the miner of block `H`.
-  - Total fees `F` are divided into `100` equal shares distributed to blocks `H+1 ..= H+100`, with remainder `F % 100` added to `H+1`.
+- **Supply cap**: `20,999,999.86350000 SKRV` (`2,099,999,986,350,000` atomic units), computed with `u64` right-shifts (`INITIAL_BLOCK_SUBSIDY >> era`).
+- **Emission**: `10 SKRV` starting at height 1, halving every `1,050,000` blocks across `30` active eras (~120 years at 120s blocks), then `0` subsidy.
+- **Coinbase verification**: Each coinbase discloses its one-time stealth `owner_pk` and `randomness` so nodes verify `output.commitment == zk_note_commitment(expected_reward, height + 60, owner_pk, randomness)`. Zero-reward blocks must not contain a coinbase output.
+- **Dynamic fee band**:
+  - Floor: `0.00001 SKRV` (`1,000` atomic units).
+  - Target block size: `2 MiB`; hard max: `4 MiB`.
+  - Block reference fee (`uniform_fee`) adjusts up to `+/- 12.5%` per block based on previous block size vs `2 MiB`, clamped to `[FEE_FLOOR, EXACT_MAX_SUPPLY / 1000]`.
+  - Transactions included in block `H` must pay a fee within `[uniform_fee, 2 * uniform_fee]`. Wallets target `uniform_fee`, keeping normal fees identical while allowing pending transactions to survive downward fee ticks after congestion.
+- **Fee smoothing**: Collected fees from block `H` enter a 100-slot FIFO ring buffer and pay `F / 100` to blocks `H+1 ..= H+100` (with `F % 100` added to `H+1`). Miners do not collect fees from their own block.
 
-## 3. Post-Quantum Cryptography (NIST Level 5), Eternal Privacy & Zero-Knowledge STARK
+## 3. Stealth Addressing, Commitment Tree & STARK Circuit
 
-- **Zero Elliptic Curves, Zero Trusted Setup**.
-- **NIST Level 5 Stealth Addresses (FIPS 203 `ML-KEM-1024` + Dual-Hash Combiner + Cascaded Dual-AEAD)**:
-  - Public address encodes an **ML-KEM-1024** encapsulation key (`1,568` bytes, Module-LWE Lattices) plus canonical `spend_root` (`32` bytes) and an 8-byte dual-hash checksum.
-  - Sender runs `ML-KEM-1024.Encaps` (`1,568` B ciphertext) and derives independent keys via **Dual-Hash Combiner (`BLAKE3-256` + `SHA3-512`)**: 1-byte View Tag, independent 256-bit keys for **Cascaded Dual-AEAD (`AES-256-GCM-SIV` inner + `XChaCha20-Poly1305` outer, `144` bytes constant with dual-hash AAD)**, and unlinkable one-time receiving key (`one_time_salt` strictly verified on scan).
-  - **Air-Gapped Watch-Only Keys (`StealthViewKeys`)**: Export `(mlkem_seed, spend_root_hash)` without `spend_secret` to monitor incoming cold-storage funds online with zero spending risk.
-- **Eternal O(1)-RAM Privacy State (Depth-40 Incremental Frontier + Disk-Indexed Nullifier B-Tree)**:
-  - **Depth-40 AOCL Merkle Frontier**: Capacity `2^40` (`1.1 trillion` notes) tracked in **1,280 bytes of RAM forever**.
-  - **Disk-Indexed Nullifier B-Tree (`redb`)**: `O(log N)` lookup with **0% false positives** and zero Bloom-filter saturation, plus atomic reorg rollback via `BLOCK_NULLIFIERS_TABLE` and collision-resistant sequential rolling BLAKE3 accumulator.
-  - **16-Block Anchor Window & Guaranteed 10-Block Maturity**: `MUTATOR_SET_ANCHOR_WINDOW = 16` (~32 min mempool survival) paired with `MIN_OUTPUT_UNLOCK_OFFSET = 26` (`16 + 10`), guaranteeing every transfer output receives at least 10 confirmations even against the oldest valid anchor.
-- **Fixed Constant-Shape 2-in / 2-out Non-Malleable Transactions**:
-  - Real and zero-value dummy inputs/outputs are indistinguishable on-chain (identical sizes, randomized 50/50 input and output slot order, zero plaintext `is_dummy` flag).
-- **Full-Soundness Miden VM 1.0 ZK-STARK (`SKERV_TX_PROGRAM_V3` over mandatory BLAKE3-256 FRI)**:
-  - 48-round full-width CSPRNG trace blinding (stack, memory, hasher, bitwise, and 2 random depth-40 Merkle verifications) + branchless `cdropw` input verification.
-  - Verifier strictly requires `HashFunction::Blake3_256`, zero precompiles, and rejects trailing proof bytes, proving ALL 9 invariants inside the STARK VM:
-    1. Depth-40 Merkle membership (`mtree_verify`) inside `anchor_root` without revealing leaf index or path.
-    2. Hash-based ownership (`spend_secret` -> `spend_root` -> `owner_pk`).
-    3. Note commitment opening (with `mem[47] == 0` constrained via `assertz`).
-    4. Input maturity (`in.unlock_height <= anchor_height`: 10 blocks for transfers, 60 for coinbase).
-    5. Output maturity (`out.unlock_height >= anchor_height + 26` on both outputs).
-    6. Faerie-Gold-proof deterministic unlinkable nullifier derivation (`commitment || aocl_leaf_index || spend_secret`) + in-circuit `nullifier_0 != nullifier_1`.
-    7. Strict unsigned range checks (`<= EXACT_MAX_SUPPLY`) + overflow-free 64-bit value conservation (`in0 + in1 == out0 + out1 + fee`).
-    8. Exact output commitments + in-circuit `out_commit_0 != out_commit_1`.
-    9. **Ciphertext Non-Malleability Binding**: `outputs_payload_hash` (BLAKE3 over all ML-KEM-1024 ciphertexts, view tags, nonces, and encrypted notes) folded directly into `StackOutputs`.
+- **Stealth addresses**:
+  - Base58-encoded `skrv1...` string containing an `ML-KEM-1024` encapsulation key (`1,568 B`), `spend_root` (`32 B`), and an 8-byte checksum (`BLAKE3[..4] || SHA3-512[..4]`). Addresses are ~2,200 characters due to the ML-KEM-1024 public key size.
+  - Senders run `ML-KEM-1024.Encaps` (`1,568 B` ciphertext), combine `(shared_secret || ciphertext)` with `BLAKE3-256` and `SHA3-512`, derive a 1-byte view tag and one-time `owner_pk`, and encrypt the 112-byte padded note with `AES-256-GCM-SIV` inside `XChaCha20-Poly1305` (`144 B` fixed ciphertext, AAD over `commitment || view_tag || kem_ciphertext`).
+  - Watch-only keys (`skrvview1...`) contain `(mlkem_seed || spend_root)` without `spend_secret`, allowing incoming output scanning without spend capability.
+- **Append-Only Commitment List (AOCL) & nullifiers**:
+  - Depth-40 Eidos Merkle tree (`2^40` leaf capacity) tracked on nodes via a 1,280-byte incremental frontier (`AoclFrontier`).
+  - Spent nullifiers are indexed in `redb` (`NULLIFIERS_TABLE`, zero false positives) with a rolling BLAKE3 commitment in block state and per-height undo logs (`BLOCK_NULLIFIERS_TABLE`) for reorganizations.
+  - Anchor window: last `16` blocks (~32 minutes). Transfer outputs enforce `unlock_height >= anchor_height + 26` (~52 minutes from anchor, ensuring at least `10` confirmations even on the oldest valid anchor). Coinbase outputs lock for `60` blocks.
+- **Transaction format & trade-offs**:
+  - Fixed 2-in / 2-out shape; real and dummy inputs/outputs have identical wire layouts, randomized slot ordering, and no plaintext dummy marker. Trade-off: spending more than two notes requires running `skrv-cli consolidate` first.
+- **STARK verification (`SKERV_TX_PROGRAM`)**:
+  - Implemented on `miden-vm 1.0.0-rc.2` requiring `HashFunction::Blake3_256` and zero precompiles.
+  - Enforces Depth-40 Merkle membership (`mtree_verify`), hash-based ownership (`spend_secret -> spend_root -> owner_pk`), input commitment opening, input and output maturity bounds, leaf-bound nullifier derivation and uniqueness, unsigned range bounds (`<= EXACT_MAX_SUPPLY`), 64-bit value conservation (`in0 + in1 == out0 + out1 + fee`), output commitment uniqueness, and `outputs_payload_hash` binding.
+  - **Security & privacy bounds**: `miden-vm 1.0.0-rc.2` verifies at **96-bit conjectured FRI soundness** (lower than ML-KEM-1024's 256-bit confidentiality margin) and does not yet include formal FRI zero-knowledge; `blind_trace` adds 48 rounds of CSPRNG trace blinding plus 2 random depth-40 Merkle verifications as a practical trace-obfuscation layer.
 
-## 4. Consensus & Mining (Pure PoW — Never Halts)
+## 4. Proof-of-Work & Consensus
 
-- **Pure Proof-of-Work**, Heaviest `U256` Cumulative Work chain selection, rolling Anti-51% `--max-reorg-depth` finality guard (default 100 blocks, clamped to `PRUNED_RETAIN_BLOCKS`).
-- **CVE-2012-2459-Proof Merkle Tree**: Domain-separated leaves (`SKERV_MERKLE_LEAF_V2`), internal nodes (`SKERV_MERKLE_NODE_V2`), odd-node promotion (`SKERV_MERKLE_ODD_V2`, never duplicating odd leaves), and final leaf-count root commitment.
-- **Upstream C++ RandomX (`randomx-rs`)**:
-  - Domain-separated seed: `BLAKE3("SKERV_MAINNET_RANDOMX_V1" || seed_block_hash)` (blocks Monero/NiceHash cross-mining).
-  - Epoch length: `2,048` blocks with a `64`-block lag, fork-accurate parent-chain seed resolution, and **2-epoch atomic-LRU cache** with thread-local verification VMs in `skrvd`.
-  - `skrv-miner` defaults to Light Mode (~256 MiB RAM, optional `--fast` 2.1 GiB dataset), uses randomized nonces/extra-nonces, reloads `.rpc_cookie` automatically on 401, and avoids thrashing on full 4 MiB blocks.
-- **Integer-Only Absolute ASERT (`i128` Fixed-Point, Zero `f64`)**:
-  - Target spacing: `120` seconds; half-life: `3,600` seconds (1 hour = 30 blocks).
-  - `MAINNET_INITIAL_TARGET` calibrated for single-CPU Block 1 launch; `MAINNET_MAX_TARGET` is 256x easier so difficulty can smoothly drop below genesis if hashrate falls.
-  - Timestamp rule: `timestamp > MTP(11)` and `timestamp <= network_time + 900` (`i64` timestamps, Year-2038 immune).
+- **Fork choice**: Heaviest `U256` cumulative work. Automatic reorganizations operate across the retained snapshot window (`2,048` blocks). Like any Proof-of-Work chain, a majority hashrate attacker can reorganize blocks beyond coinbase/transfer maturity.
+- **Merkle tree**: Domain-separated transaction Merkle tree (`SKERV_MERKLE_LEAF_V2`, `SKERV_MERKLE_NODE_V2`, `SKERV_MERKLE_ODD_V2` without duplicating odd leaves, plus final leaf-count binding).
+- **RandomX (`randomx-rs`)**:
+  - Seed key: `BLAKE3("SKERV_MAINNET_RANDOMX_V1" || seed_block_hash)` (or `TESTNET`).
+  - Epoch length: `2,048` blocks with a `64`-block lag; 2-epoch LRU cache in Light mode.
+- **ASERT difficulty**:
+  - Pure `i128` fixed-point cubic polynomial (no floating-point math).
+  - Target spacing: `120` seconds; half-life: `3,600` seconds (30 blocks).
+  - Timestamps must satisfy `timestamp > MTP(11)` and `timestamp <= local_time + 7200` (2 hours).
 
-## 5. Post-Quantum Networking, Hardened RPC, Storage & Launch OpSec
+## 5. Networking, Storage & RPC
 
-- **Dual Transport (`libp2p`)**: QUIC + TCP for clearnet; strict TCP-only + Noise + Yamux + RFC 1928 SOCKS5 bridge (`/onion3/` + IPv4/IPv6 + 15s timeout, zero clearnet UDP/DNS/Kademlia leaks) for Tor/I2P (`--proxy` / `--tor`).
-- **Post-Quantum Encrypted Dandelion++ Stem (`ML-KEM-1024` + Cascaded `AES-256-GCM-SIV` + `XChaCha20-Poly1305`)**: Every node exchanges ephemeral ML-KEM-1024 keys on connect and wraps unicast outbound-only Stem relays in an independent PQ envelope, paired with `Anonymous` Gossipsub (BLAKE3 message IDs), validation before forwarding, cycle deduplication, 90% stem continuation, and 10-30s embargo timers.
-- **Anti-DoS & Anti-Eclipse**: Headers-First PoW/target pre-validation, 24-hour IP-level + PeerId Misbehavior Auto-Banning (`PEER_BAN_THRESHOLD = 100`), max `16` outbound peers (1 per IPv4 `/16` or IPv6 `/48`), max `64` inbound peers (2 per subnet), strict Tor/clearnet isolation, Kademlia DHT + PEX + randomized-eviction `peers.dat` (2,048 max entries), bounded side-block storage (`256` max), and automatic stale-mempool eviction.
-- **Storage (`redb`, Schema Version 1)**: Archival mode (default) retains full unpruned blocks for eternal IBD from Genesis plus historical stealth records; Pruned/Miner modes prune blocks beyond 2,048 blocks atomically inside `put_block`.
-- **Hardened RPC Interface**: Mandatory atomic `0600` 256-bit `.rpc_cookie` Bearer auth (constant-time `subtle` verification), strict Anti-DNS-Rebinding `Host`/`Origin` enforcement, optional zero-TCP **Unix Domain Socket (`--rpc-unix`, mode `0600`)**, strict query limits (`1,000` blocks / `4,096` nullifiers, `X-Archival-Last-Height` pagination), and versioned `/status` metadata for third-party GUIs/explorers/pools.
-- **Encrypted Wallet (`skrv-cli`)**: Offline 24-word BIP-39 generation, Argon2id (`128 MiB` RAM, 4 iterations, 32-byte salt) + Dual-AEAD encrypted `wallet.dat` (`0600`), encrypted reorg-safe incremental scan cache (`<wallet>.cache`, `0600`, auto-fallback to Block 0 on reorg), decoy-padded shuffled nullifier queries, `consolidate` command, `--max-fee` guard, and local Depth-40 Merkle path construction.
-- **Zero-Leak Reproducible Builds**: `./scripts/build-clean.sh` and `.github/workflows/release.yml` remap all local paths, strip symbols, abort on panic, and build native Linux and Windows `.exe` binaries.
+- **P2P (`libp2p`)**:
+  - Clearnet: QUIC and TCP + Noise + Yamux with Kademlia DHT and Peer Exchange (PEX).
+  - Tor/proxy mode (`--tor` / `--proxy`): TCP + Noise + Yamux only, bound to `127.0.0.1`, routing outbound dials through RFC 1928 SOCKS5 with Kademlia disabled.
+  - Pre-handshake connection limits, per-subnet outbound/inbound caps (IPv4 `/16`, IPv6 `/48`), validate-before-forward gossipsub (`Anonymous` mode with BLAKE3 message IDs), per-peer sync/PEX rate limits, 24-hour IP/PeerId misbehavior bans, persistent `node.key`, and tried-only `peers.dat` with 30-day expiry.
+  - Dandelion++ stem relays require completed ephemeral `ML-KEM-1024` + dual-AEAD key exchange with outbound peers (no unencrypted stem fallback).
+- **Storage (`redb`)**:
+  - `archival` (default) retains full blocks and stealth output records for wallet scanning and IBD. `pruned` and `miner` modes prune old block bodies beyond `2,048` blocks.
+  - Side-chain storage is capped at `256` blocks, evicting leaf side blocks with lowest cumulative work first while preserving branch ancestors.
+- **Local RPC**:
+  - Bound to `127.0.0.1` (or Unix socket via `--rpc-unix`, mode `0600`) with constant-time 256-bit `.rpc_cookie` Bearer authentication, `Host`/`Origin` validation, and `/status` exposing protocol/RPC versions and fee parameters.

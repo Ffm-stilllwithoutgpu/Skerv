@@ -48,11 +48,36 @@ pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 16; // Last 16 blocks (~32 min)
 pub const MIN_OUTPUT_UNLOCK_OFFSET: u64 = (MUTATOR_SET_ANCHOR_WINDOW as u64) + TRANSFER_MATURITY; // 26 blocks
 pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices per removal record
 
+/// Default seed peer multiaddrs (empty until public seed nodes are operated).
+pub const MAINNET_SEED_NODES: &[&str] = &[];
+pub const TESTNET_SEED_NODES: &[&str] = &[];
+
+/// Default OS-standard data directory (`~/.skerv` on Unix, `%APPDATA%\skerv` on Windows).
+pub fn default_data_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.is_empty() {
+                return std::path::PathBuf::from(appdata).join("skerv");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                return std::path::PathBuf::from(home).join(".skerv");
+            }
+        }
+    }
+    std::path::PathBuf::from("./skerv-data")
+}
+
 /// Consensus & ASERT difficulty parameters.
 pub const TARGET_BLOCK_TIME_SECS: i64 = 120; // 2 minutes
 pub const ASERT_HALF_LIFE_SECS: i64 = 3_600; // 1 hour (30 blocks) for responsive difficulty adjustment
 pub const MTP_WINDOW: usize = 11; // Median Time Past over last 11 blocks
-pub const MAX_FUTURE_BLOCK_TIME_SECS: i64 = 900; // 15 minutes future cap
+pub const MAX_FUTURE_BLOCK_TIME_SECS: i64 = 7_200; // 2 hours future cap (matches Bitcoin/Monero clock drift tolerance)
 
 /// RandomX PoW epoch parameters.
 pub const RANDOMX_DOMAIN_MAINNET: &[u8] = b"SKERV_MAINNET_RANDOMX_V1";
@@ -71,8 +96,8 @@ pub const MAX_COINBASE_EXTRA_DATA: usize = 128;
 pub const MAX_MEMPOOL_TXS: usize = 4_096;
 /// Maximum allowed wire message size for bincode deserialization (anti-deserialization-bomb cap).
 pub const MAX_WIRE_MESSAGE_SIZE: usize = MAX_BLOCK_SIZE + 65_536;
-/// Default maximum automatic reorg depth (rolling finality protection against secret 51% deep forks).
-pub const DEFAULT_MAX_REORG_DEPTH: u64 = 100;
+/// Default maximum automatic reorg depth (full retained snapshot window so honest nodes never split).
+pub const DEFAULT_MAX_REORG_DEPTH: u64 = PRUNED_RETAIN_BLOCKS;
 
 /// Strict RPC anti-DoS query limits.
 pub const MAX_RPC_ARCHIVAL_RANGE: u64 = 1_000;

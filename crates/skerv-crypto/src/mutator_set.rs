@@ -1,11 +1,11 @@
-//! Eternal O(1)-RAM Privacy Ledger State (`MutatorSet`):
-//! - **Depth-40 Incremental Merkle Frontier (`AoclFrontier`)**: tracks `2^40` (1.1 trillion)
-//!   note commitments (~40,000 years of full 4 MiB blocks) in **1,280 bytes of RAM FOREVER**!
-//! - **Wallet-side `LocalAoclTree`**: builds secret Depth-40 `MerklePath`s locally without
-//!   ever revealing leaf indices to remote nodes.
-//! - **Zero-Saturation Nullifier Accumulator (`NullifierAcc`)**: O(1) constant-size commitment
-//!   paired with an unbounded, zero-false-positive disk-indexed `redb` nullifier B-tree table.
-//! - **16-block Anchor Window**: keeps mempool transactions valid across new blocks (~32 min).
+//! Commitment-set ledger state (`MutatorSet`):
+//! - **Depth-40 Append-Only Commitment List (`AoclFrontier`)**: tracks up to `2^40`
+//!   note commitments using a 1,280-byte frontier in RAM.
+//! - **Wallet-side `LocalAoclTree`**: builds Depth-40 `MerklePath`s locally without
+//!   querying leaf indices from remote nodes.
+//! - **Nullifier accumulator (`NullifierAcc`)**: constant-size rolling BLAKE3 commitment
+//!   paired with a disk-indexed `redb` nullifier B-tree table.
+//! - **16-block `AnchorWindow`**: keeps pending transactions valid across recent blocks (~32 min).
 
 use crate::zk_primitives::{
     bytes_to_canonical_word, hash_to_word, word_to_hash, zk_dummy_nullifier, zk_merkle_merge,
@@ -47,8 +47,8 @@ pub fn empty_subtree_roots() -> &'static [Word; (AOCL_TREE_DEPTH as usize) + 1] 
     })
 }
 
-/// O(1)-RAM Depth-40 Incremental Merkle Frontier (`40 * 32 = 1,280 bytes` FOREVER!).
-/// Produces the exact bit-for-bit Depth-40 Eidos Merkle root verified by Miden VM's `mtree_verify`.
+/// O(1)-RAM Depth-40 incremental Merkle frontier (Append-Only Commitment List, 1,280 bytes).
+/// Produces the exact Depth-40 Eidos Merkle root verified by Miden VM's `mtree_verify`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AoclFrontier {
     leaf_count: u64,
@@ -311,8 +311,8 @@ impl AnchorWindow {
     }
 }
 
-/// Constant-memory (`~4.8 KB` FOREVER!) Mutator Set consensus state combining:
-/// - Depth-40 `AoclFrontier` (1,280 bytes)
+/// Constant-size (~2 KB) Mutator Set consensus state combining:
+/// - Depth-40 `AoclFrontier` (Append-Only Commitment List, 1,280 bytes)
 /// - `NullifierAcc` rolling commitment (40 bytes)
 /// - 16-block `AnchorWindow` (~640 bytes)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,5 +452,14 @@ mod tests {
         // One more block expires height 1 from the anchor window
         ms.commit_block_root((MUTATOR_SET_ANCHOR_WINDOW as u64) + 1);
         assert!(!ms.anchor_window.contains(1, &root_h1));
+    }
+
+    #[test]
+    fn test_genesis_mutator_set_root_matches_empty_state() {
+        let ms = MutatorSet::new();
+        let mainnet = skerv_core::genesis_block(skerv_core::Network::Mainnet);
+        let testnet = skerv_core::genesis_block(skerv_core::Network::Testnet);
+        assert_eq!(mainnet.header.mutator_set_root, ms.root());
+        assert_eq!(testnet.header.mutator_set_root, ms.root());
     }
 }

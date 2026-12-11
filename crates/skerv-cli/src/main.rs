@@ -1,15 +1,4 @@
-//! `skrv-cli` — Offline-Capable NIST Level 5 Post-Quantum Skerv (SKRV) Wallet CLI.
-//!
-//! Features:
-//! - Offline 24-word BIP-39 mnemonic generation & deterministic **ML-KEM-1024** key derivation.
-//! - Paranoid encrypted `wallet.dat` (Argon2id v19: 128 MiB RAM, 4 iterations, 32-byte salt
-//!   + Cascaded AES-256-GCM-SIV & XChaCha20-Poly1305 AEAD, mode `0600`, zero plaintext seed on disk).
-//! - Air-gapped Cold-Storage **View-Only Watch Keys** (`export-view-key` / `watch-balance`)
-//!   that scan incoming funds online without ever exposing `spend_secret`.
-//! - Authenticated RPC (`--rpc-cookie` / `--rpc-token` / `SKERV_RPC_TOKEN`) AND zero-TCP
-//!   Unix Domain Socket support (`--rpc-unix`).
-//! - Fixed 2-in / 2-out non-malleable transactions with local Depth-40 Merkle proof building
-//!   and full-soundness Miden VM BLAKE3-256 FRI ZK-STARK proofs.
+//! `skrv-cli` — Skerv (SKRV) wallet CLI.
 
 use aes_gcm_siv::{
     aead::{Aead, KeyInit, Payload},
@@ -24,50 +13,56 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
 use skerv_core::{
-    Hash, Transaction, TxInputData, ATOMIC_UNITS_PER_SKRV, MIN_OUTPUT_UNLOCK_OFFSET,
+    default_data_dir, Hash, Transaction, TxInputData, ATOMIC_UNITS_PER_SKRV,
+    MIN_OUTPUT_UNLOCK_OFFSET,
 };
 use skerv_crypto::{
     AoclFrontier, LocalAoclTree, NotePlaintext, NoteWitness, NullifierAcc, StarkProver,
     StealthAddress, StealthViewKeys, StealthWalletKeys, TxPublicInputs, TxWitness,
 };
 use skerv_storage::ArchivedStealthRecord;
+use std::collections::HashSet;
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Paranoid Argon2id KDF parameters: 128 MiB RAM, 4 iterations, 1 lane, 64-byte dual-cipher master key.
+/// Argon2id KDF parameters: 128 MiB RAM, 4 iterations, 1 lane, 64-byte output.
 const ARGON2_M_COST_KIB: u32 = 131_072;
 const ARGON2_T_COST: u32 = 4;
 const ARGON2_P_COST: u32 = 1;
+const WALLET_FILE_VERSION: u16 = 3;
+const WALLET_CACHE_VERSION: u16 = 2;
+const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
 
 #[derive(Parser, Debug)]
-#[command(name = "skrv-cli", about = "Skerv (SKRV) NIST Level 5 post-quantum wallet CLI")]
+#[command(name = "skrv-cli", version, about = "Skerv (SKRV) wallet CLI")]
 struct Cli {
     /// Path to encrypted wallet file.
     #[arg(long, default_value = "wallet.dat")]
     wallet: PathBuf,
 
-    /// Wallet encryption password (or set SKERV_WALLET_PASSWORD env var).
-    #[arg(long, env = "SKERV_WALLET_PASSWORD")]
+    /// Wallet password (omit to enter interactively without echo).
+    #[arg(long, env = "SKERV_WALLET_PASSWORD", hide_env_values = true)]
     password: Option<String>,
 
     /// Local skrvd RPC URL (ignored when --rpc-unix is set).
     #[arg(long, default_value = "http://127.0.0.1:19472")]
     rpc: String,
 
-    /// Optional Unix Domain Socket path for zero-TCP local RPC.
+    /// Unix socket path for local RPC.
     #[arg(long)]
     rpc_unix: Option<PathBuf>,
 
-    /// Path to skrvd's `.rpc_cookie` authentication file.
-    #[arg(long, default_value = "./skerv-data/.rpc_cookie")]
-    rpc_cookie: PathBuf,
+    /// Path to skrvd's .rpc_cookie file (default: <data-dir>/.rpc_cookie).
+    #[arg(long)]
+    rpc_cookie: Option<PathBuf>,
 
-    /// Explicit RPC bearer token (overrides `--rpc-cookie`; or set SKERV_RPC_TOKEN env var).
-    #[arg(long, env = "SKERV_RPC_TOKEN")]
+    /// Explicit RPC bearer token (overrides --rpc-cookie).
+    #[arg(long, env = "SKERV_RPC_TOKEN", hide_env_values = true)]
     rpc_token: Option<String>,
 
-    /// Disable encrypted incremental wallet cache (`<wallet>.cache`) and force a full Block-0 rescan.
+    /// Disable local scan cache (<wallet>.cache) and rescan from block 0.
     #[arg(long, default_value_t = false)]
     no_cache: bool,
 
@@ -77,54 +72,60 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Generate a new 24-word BIP-39 wallet offline (Argon2id 128MiB + AES-256-GCM-SIV + XChaCha20-Poly1305).
+    /// Create a new encrypted wallet offline and display its 24-word seed phrase.
     Init {
-        /// Allow overwriting an existing wallet file.
+        /// Overwrite an existing wallet file.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Recover a wallet from an existing 24-word BIP-39 seed phrase.
+    /// Recover a wallet from a 24-word BIP-39 seed phrase.
     Recover {
-        /// 24-word BIP-39 mnemonic phrase (quoted).
+        /// 24-word seed phrase (omit to enter interactively without echo).
         #[arg(long)]
-        mnemonic: String,
-        /// Allow overwriting an existing wallet file.
+        mnemonic: Option<String>,
+        /// Overwrite an existing wallet file.
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Display the wallet's public FIPS 203 ML-KEM-1024 stealth address (no password required).
+    /// Print the wallet's receiving address (no password required).
     Address,
-    /// Export an air-gapped View-Only Watch Key (`skrvview1...`, never exposes spend_secret).
+    /// Export the wallet's watch-only key (skrvview1..., no spend capability).
     ExportViewKey,
-    /// Scan an archival node online using ONLY a View-Only Watch Key (cold-storage safe).
+    /// Scan an archival node using a watch-only key.
     WatchBalance {
-        /// Encoded view-only key (`skrvview1...`).
+        /// Watch-only key (skrvview1...; omit to enter interactively without echo).
         #[arg(long)]
-        view_key: String,
+        view_key: Option<String>,
     },
-    /// Scan an archival node for owned notes and display spendable balance.
+    /// Sync with an archival node and print spendable and locked balances.
     Balance,
-    /// Build and broadcast a private non-malleable 2-in / 2-out transaction.
+    /// List received notes with block heights, amounts, and spend status.
+    History,
+    /// Create and broadcast a 2-in / 2-out transaction.
     Send {
-        /// Recipient stealth address (`skrv1...`).
+        /// Recipient address (skrv1...).
         #[arg(long)]
         to: String,
-        /// Exact decimal amount in SKRV (up to 8 decimal places, e.g. "1.5" or "0.00001000").
+        /// Amount in SKRV (up to 8 decimal places, e.g. "1.5" or "0.00001").
         #[arg(long)]
         amount: String,
-        /// Maximum uniform fee willing to pay in SKRV (safety guard against fee spikes/malicious RPC).
-        #[arg(long, default_value = "1.0")]
+        /// Maximum fee willing to pay in SKRV.
+        #[arg(long, default_value = "0.01")]
         max_fee: String,
+        /// Skip interactive confirmation prompt.
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
     },
-    /// Consolidate the 2 largest mature notes into 1 note back to yourself (lets you spend >2 notes).
+    /// Merge the 2 largest mature notes into 1 note back to this wallet.
     Consolidate {
-        /// Maximum uniform fee willing to pay in SKRV.
-        #[arg(long, default_value = "1.0")]
+        /// Maximum fee willing to pay in SKRV.
+        #[arg(long, default_value = "0.01")]
         max_fee: String,
+        /// Skip interactive confirmation prompt.
+        #[arg(short = 'y', long, default_value_t = false)]
+        yes: bool,
     },
 }
-
-const WALLET_CACHE_VERSION: u16 = 1;
 
 /// Encrypted on-disk wallet format (never stores mnemonic in plaintext).
 #[derive(Serialize, Deserialize)]
@@ -137,16 +138,17 @@ struct EncryptedWalletFile {
     address: String,
 }
 
-/// View-only cached owned note (NEVER stores `spend_secret`).
+/// Cached owned note metadata (never stores spend_secret).
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedOwnedNote {
+    block_height: u64,
     commitment: Hash,
     note: NotePlaintext,
     owner_pk: Hash,
     aocl_leaf_index: u64,
 }
 
-/// Inner plaintext state for the encrypted incremental wallet cache (`<wallet>.cache`).
+/// Plaintext payload for the encrypted incremental scan cache (<wallet>.cache).
 #[derive(Serialize, Deserialize)]
 struct WalletCachePlaintext {
     version: u16,
@@ -158,7 +160,7 @@ struct WalletCachePlaintext {
     owned_notes: Vec<CachedOwnedNote>,
 }
 
-/// Encrypted on-disk incremental wallet cache (Cascaded AES-256-GCM-SIV + XChaCha20-Poly1305).
+/// Encrypted on-disk incremental scan cache.
 #[derive(Serialize, Deserialize)]
 struct EncryptedWalletCacheFile {
     version: u16,
@@ -175,6 +177,7 @@ struct NodeStatus {
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct OwnedNote {
+    block_height: u64,
     #[zeroize(skip)]
     note: NotePlaintext,
     #[zeroize(skip)]
@@ -185,26 +188,209 @@ struct OwnedNote {
     commitment: Hash,
 }
 
-/// Exact integer SKRV decimal formatting (zero f64 precision loss near 21M SKRV!).
+/// Exact integer SKRV formatting (8 decimal places).
 fn format_skrv(atomic: u64) -> String {
     let whole = atomic / ATOMIC_UNITS_PER_SKRV;
     let frac = atomic % ATOMIC_UNITS_PER_SKRV;
     format!("{whole}.{frac:08}")
 }
 
-fn random_bool() -> bool {
-    let mut b = [0u8; 1];
-    let _ = getrandom::fill(&mut b);
-    (b[0] & 1) == 1
+fn short_addr(addr: &str) -> String {
+    if addr.len() > 40 {
+        format!("{}...{}", &addr[..24], &addr[addr.len() - 12..])
+    } else {
+        addr.to_string()
+    }
 }
 
-fn paranoid_argon2_v3() -> anyhow::Result<Argon2<'static>> {
+fn print_mnemonic_grid(phrase: &str) {
+    let words: Vec<&str> = phrase.split_whitespace().collect();
+    for (row_idx, row) in words.chunks(4).enumerate() {
+        let mut line = String::new();
+        for (col_idx, word) in row.iter().enumerate() {
+            let num = row_idx * 4 + col_idx + 1;
+            line.push_str(&format!("{num:>2}. {word:<14}"));
+        }
+        println!("  {}", line.trim_end());
+    }
+}
+
+fn random_bool() -> anyhow::Result<bool> {
+    let mut b = [0u8; 1];
+    getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
+    Ok((b[0] & 1) == 1)
+}
+
+#[cfg(unix)]
+fn read_hidden_line(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        line.zeroize();
+        return Ok(Zeroizing::new(trimmed));
+    }
+
+    let mut stderr = io::stderr();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+
+    struct TermiosGuard {
+        orig: libc::termios,
+    }
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the previously queried terminal attributes on STDIN_FILENO.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
+        anyhow::bail!("failed to read terminal attributes for hidden input");
+    }
+    let guard = TermiosGuard { orig };
+    let mut no_echo = orig;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &no_echo) } != 0 {
+        anyhow::bail!("failed to disable terminal echo");
+    }
+
+    let mut line = String::new();
+    let read_res = stdin.lock().read_line(&mut line);
+    drop(guard);
+    writeln!(stderr)?;
+    read_res?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    line.zeroize();
+    Ok(Zeroizing::new(trimmed))
+}
+
+#[cfg(windows)]
+fn read_hidden_line(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        let mut line = String::new();
+        stdin.lock().read_line(&mut line)?;
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        line.zeroize();
+        return Ok(Zeroizing::new(trimmed));
+    }
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+    }
+
+    let mut stderr = io::stderr();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle == 0 || handle == -1 {
+        anyhow::bail!("failed to open Windows console input handle");
+    }
+    let mut orig_mode: u32 = 0;
+    if unsafe { GetConsoleMode(handle, &mut orig_mode) } == 0 {
+        anyhow::bail!("failed to read Windows console mode");
+    }
+    struct ConsoleGuard {
+        handle: isize,
+        orig_mode: u32,
+    }
+    impl Drop for ConsoleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetConsoleMode(self.handle, self.orig_mode);
+            }
+        }
+    }
+    let guard = ConsoleGuard { handle, orig_mode };
+    if unsafe { SetConsoleMode(handle, orig_mode & !ENABLE_ECHO_INPUT) } == 0 {
+        anyhow::bail!("failed to disable Windows console echo");
+    }
+
+    let mut line = String::new();
+    let read_res = stdin.lock().read_line(&mut line);
+    drop(guard);
+    writeln!(stderr)?;
+    read_res?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    line.zeroize();
+    Ok(Zeroizing::new(trimmed))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_hidden_line(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    let mut stderr = io::stderr();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+    line.zeroize();
+    Ok(Zeroizing::new(trimmed))
+}
+
+fn resolve_password(
+    opt: &Option<String>,
+    confirm_new: bool,
+) -> anyhow::Result<Zeroizing<String>> {
+    if let Some(pw) = opt {
+        if pw.is_empty() {
+            anyhow::bail!("wallet password cannot be empty");
+        }
+        if std::env::var_os("SKERV_WALLET_PASSWORD").is_none() {
+            eprintln!(
+                "Warning: passing --password on the command line may expose it in shell history or process lists."
+            );
+        }
+        return Ok(Zeroizing::new(pw.clone()));
+    }
+
+    let pw = read_hidden_line("Wallet password: ")?;
+    if pw.is_empty() {
+        anyhow::bail!("wallet password cannot be empty");
+    }
+    if confirm_new && io::stdin().is_terminal() {
+        let confirm = read_hidden_line("Confirm wallet password: ")?;
+        if pw.as_str() != confirm.as_str() {
+            anyhow::bail!("passwords do not match");
+        }
+    }
+    Ok(pw)
+}
+
+fn confirm_action(summary: &str, auto_yes: bool) -> anyhow::Result<bool> {
+    println!("{summary}");
+    if auto_yes {
+        return Ok(true);
+    }
+    let mut stderr = io::stderr();
+    write!(stderr, "Proceed? [y/N]: ")?;
+    stderr.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn wallet_argon2() -> anyhow::Result<Argon2<'static>> {
     let params = Params::new(ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST, Some(64))
         .map_err(|e| anyhow::anyhow!("Argon2id params error: {e}"))?;
     Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
 }
 
-fn expand_wallet_v3_keys(master64: &[u8; 64], nonce24: &[u8; 24]) -> ([u8; 32], [u8; 12], [u8; 32]) {
+fn expand_wallet_keys(master64: &[u8; 64], nonce24: &[u8; 24]) -> ([u8; 32], [u8; 12], [u8; 32]) {
     let mut s3 = Sha3_512::new();
     s3.update(b"SKERV_WALLET_V3_AES256_SHA3");
     s3.update(master64);
@@ -234,30 +420,29 @@ fn encrypt_wallet_file(
     getrandom::fill(&mut salt)?;
     getrandom::fill(&mut nonce)?;
 
-    let mut master = [0u8; 64];
-    paranoid_argon2_v3()?
-        .hash_password_into(password.as_bytes(), &salt, &mut master)
+    let mut master = Zeroizing::new([0u8; 64]);
+    wallet_argon2()?
+        .hash_password_into(password.as_bytes(), &salt, master.as_mut())
         .map_err(|e| anyhow::anyhow!("Argon2id KDF failed: {e}"))?;
 
-    let (mut k_aes, aes_nonce, mut k_chacha) = expand_wallet_v3_keys(&master, &nonce);
-    master.zeroize();
+    let (k_aes_raw, aes_nonce, k_chacha_raw) = expand_wallet_keys(&master, &nonce);
+    let k_aes = Zeroizing::new(k_aes_raw);
+    let k_chacha = Zeroizing::new(k_chacha_raw);
 
-    // Layer 1 (Inner): AES-256-GCM-SIV (SPN, key from SHA3-512)
-    let aes = Aes256GcmSiv::new_from_slice(&k_aes)
+    let aes = Aes256GcmSiv::new_from_slice(k_aes.as_slice())
         .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV init failed"))?;
-    let inner = aes
-        .encrypt(
+    let inner = Zeroizing::new(
+        aes.encrypt(
             &AesNonce::from(aes_nonce),
             Payload {
                 msg: mnemonic.as_bytes(),
                 aad: address.as_bytes(),
             },
         )
-        .map_err(|_| anyhow::anyhow!("wallet inner AES encryption failed"))?;
-    k_aes.zeroize();
+        .map_err(|_| anyhow::anyhow!("wallet inner encryption failed"))?,
+    );
 
-    // Layer 2 (Outer): XChaCha20-Poly1305 (ARX, independent key from BLAKE3)
-    let chacha = XChaCha20Poly1305::new_from_slice(&k_chacha)
+    let chacha = XChaCha20Poly1305::new_from_slice(k_chacha.as_slice())
         .map_err(|_| anyhow::anyhow!("XChaCha20-Poly1305 init failed"))?;
     let ciphertext = chacha
         .encrypt(
@@ -267,11 +452,10 @@ fn encrypt_wallet_file(
                 aad: address.as_bytes(),
             },
         )
-        .map_err(|_| anyhow::anyhow!("wallet outer XChaCha encryption failed"))?;
-    k_chacha.zeroize();
+        .map_err(|_| anyhow::anyhow!("wallet outer encryption failed"))?;
 
     Ok(EncryptedWalletFile {
-        version: 3,
+        version: WALLET_FILE_VERSION,
         kdf: "argon2id-v19-128m-t4-p1+sha3-512+blake3+aes256gcmsiv+xchacha20poly1305".to_string(),
         salt_hex: hex::encode(salt),
         nonce_hex: hex::encode(nonce),
@@ -283,7 +467,14 @@ fn encrypt_wallet_file(
 fn decrypt_wallet_file(
     wf: &EncryptedWalletFile,
     password: &str,
-) -> anyhow::Result<StealthWalletKeys> {
+) -> anyhow::Result<(StealthWalletKeys, Zeroizing<[u8; 64]>)> {
+    if wf.version != WALLET_FILE_VERSION {
+        anyhow::bail!(
+            "unsupported wallet format version {} (expected {})",
+            wf.version,
+            WALLET_FILE_VERSION
+        );
+    }
     let salt = hex::decode(&wf.salt_hex)?;
     let nonce_bytes = hex::decode(&wf.nonce_hex)?;
     let ciphertext = hex::decode(&wf.ciphertext_hex)?;
@@ -293,115 +484,83 @@ fn decrypt_wallet_file(
     let mut nonce = [0u8; 24];
     nonce.copy_from_slice(&nonce_bytes);
 
-    let mut pt = match wf.version {
-        3 => {
-            let mut master = [0u8; 64];
-            paranoid_argon2_v3()?
-                .hash_password_into(password.as_bytes(), &salt, &mut master)
-                .map_err(|e| anyhow::anyhow!("Argon2id KDF failed: {e}"))?;
-            let (mut k_aes, aes_nonce, mut k_chacha) = expand_wallet_v3_keys(&master, &nonce);
-            master.zeroize();
+    let mut master = Zeroizing::new([0u8; 64]);
+    wallet_argon2()?
+        .hash_password_into(password.as_bytes(), &salt, master.as_mut())
+        .map_err(|e| anyhow::anyhow!("Argon2id KDF failed: {e}"))?;
+    let (k_aes_raw, aes_nonce, k_chacha_raw) = expand_wallet_keys(&master, &nonce);
+    let k_aes = Zeroizing::new(k_aes_raw);
+    let k_chacha = Zeroizing::new(k_chacha_raw);
 
-            let chacha = XChaCha20Poly1305::new_from_slice(&k_chacha)
-                .map_err(|_| anyhow::anyhow!("XChaCha20-Poly1305 init failed"))?;
-            let inner = chacha
-                .decrypt(
-                    &XNonce::from(nonce),
-                    Payload {
-                        msg: ciphertext.as_slice(),
-                        aad: wf.address.as_bytes(),
-                    },
-                )
-                .map_err(|_| anyhow::anyhow!("incorrect wallet password or tampered wallet file"))?;
-            k_chacha.zeroize();
+    let chacha = XChaCha20Poly1305::new_from_slice(k_chacha.as_slice())
+        .map_err(|_| anyhow::anyhow!("XChaCha20-Poly1305 init failed"))?;
+    let inner = Zeroizing::new(
+        chacha
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ciphertext.as_slice(),
+                    aad: wf.address.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("incorrect wallet password or corrupted wallet file"))?,
+    );
 
-            let aes = Aes256GcmSiv::new_from_slice(&k_aes)
-                .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV init failed"))?;
-            let decrypted = aes
-                .decrypt(
-                    &AesNonce::from(aes_nonce),
-                    Payload {
-                        msg: inner.as_slice(),
-                        aad: wf.address.as_bytes(),
-                    },
-                )
-                .map_err(|_| anyhow::anyhow!("incorrect wallet password or tampered wallet file"))?;
-            k_aes.zeroize();
-            decrypted
-        }
-        1 | 2 => {
-            let kdf = if wf.version == 2 {
-                let p = Params::new(65_536, 4, 1, Some(32))
-                    .map_err(|e| anyhow::anyhow!("Argon2id params error: {e}"))?;
-                Argon2::new(Algorithm::Argon2id, Version::V0x13, p)
-            } else {
-                Argon2::default()
-            };
-            let mut key = [0u8; 32];
-            kdf.hash_password_into(password.as_bytes(), &salt, &mut key)
-                .map_err(|e| anyhow::anyhow!("Argon2id KDF failed: {e}"))?;
-            let cipher = XChaCha20Poly1305::new_from_slice(&key)
-                .map_err(|_| anyhow::anyhow!("AEAD cipher init failed"))?;
-            let decrypted = cipher
-                .decrypt(
-                    &XNonce::from(nonce),
-                    Payload {
-                        msg: ciphertext.as_slice(),
-                        aad: wf.address.as_bytes(),
-                    },
-                )
-                .map_err(|_| anyhow::anyhow!("incorrect wallet password or tampered wallet file"))?;
-            key.zeroize();
-            decrypted
-        }
-        v => anyhow::bail!("unsupported wallet version {v}"),
-    };
+    let aes = Aes256GcmSiv::new_from_slice(k_aes.as_slice())
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV init failed"))?;
+    let pt = Zeroizing::new(
+        aes.decrypt(
+            &AesNonce::from(aes_nonce),
+            Payload {
+                msg: inner.as_slice(),
+                aad: wf.address.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("incorrect wallet password or corrupted wallet file"))?,
+    );
 
-    let mut phrase = String::from_utf8(pt.clone())?;
-    pt.zeroize();
-
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, &phrase)?;
-    phrase.zeroize();
+    let phrase = Zeroizing::new(String::from_utf8(pt.as_slice().to_vec())?);
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.as_str())?;
     let mut seed = mnemonic.to_seed("");
     let keys = StealthWalletKeys::from_master_seed(&seed);
     seed.zeroize();
-    Ok(keys)
+    Ok((keys, master))
 }
 
-fn require_password(opt: &Option<String>) -> anyhow::Result<String> {
-    if let Some(pw) = opt {
-        if pw.is_empty() {
-            anyhow::bail!("wallet password cannot be empty");
-        }
-        return Ok(pw.clone());
-    }
-    anyhow::bail!("set SKERV_WALLET_PASSWORD env var (recommended) or pass --password <PASS>")
-}
-
-fn load_wallet_meta(path: &PathBuf) -> anyhow::Result<EncryptedWalletFile> {
-    let text = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+fn load_wallet_meta(path: &Path) -> anyhow::Result<EncryptedWalletFile> {
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read wallet file at {}: {e}",
+            path.display()
+        )
+    })?;
+    serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("invalid wallet file at {}: {e}", path.display()))
 }
 
 fn load_wallet_keys(
-    path: &PathBuf,
+    path: &Path,
     password: &Option<String>,
-) -> anyhow::Result<(EncryptedWalletFile, StealthWalletKeys)> {
+) -> anyhow::Result<(EncryptedWalletFile, StealthWalletKeys, Zeroizing<[u8; 64]>)> {
     let wf = load_wallet_meta(path)?;
-    let pw = require_password(password)?;
-    let keys = decrypt_wallet_file(&wf, &pw)?;
-    Ok((wf, keys))
+    let pw = resolve_password(password, false)?;
+    let (keys, master) = decrypt_wallet_file(&wf, pw.as_str())?;
+    Ok((wf, keys, master))
 }
 
 fn build_rpc_client(cli: &Cli) -> anyhow::Result<(reqwest::Client, String)> {
     let token = if let Some(ref t) = cli.rpc_token {
         t.trim().to_string()
     } else {
-        std::fs::read_to_string(&cli.rpc_cookie)
+        let cookie_path = cli
+            .rpc_cookie
+            .clone()
+            .unwrap_or_else(|| default_data_dir().join(".rpc_cookie"));
+        std::fs::read_to_string(&cookie_path)
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "failed to read RPC cookie at {} ({e}); pass --rpc-cookie or --rpc-token",
-                    cli.rpc_cookie.display()
+                    "failed to read RPC cookie at {} ({e}); start skrvd or pass --rpc-cookie / --rpc-token",
+                    cookie_path.display()
                 )
             })?
             .trim()
@@ -436,7 +595,7 @@ fn build_rpc_client(cli: &Cli) -> anyhow::Result<(reqwest::Client, String)> {
     Ok((builder.build()?, base_url))
 }
 
-/// Exact decimal parser for SKRV amounts (zero floating-point precision loss across all 21M SKRV).
+/// Exact decimal parser for SKRV amounts (up to 8 decimal places).
 fn parse_skrv_amount(s: &str) -> anyhow::Result<u64> {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
@@ -471,15 +630,18 @@ fn parse_skrv_amount(s: &str) -> anyhow::Result<u64> {
     Ok(total)
 }
 
-/// Atomically write a sensitive file with strict `0600` owner-only permissions on Unix
-/// (eliminates 0644 -> 0600 TOCTOU permission window and partial-write corruption).
+/// Atomically write a sensitive file with mode `0600` on Unix and `sync_all` on all platforms.
 fn write_file_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
     let tmp_path = PathBuf::from(tmp_os);
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let _ = std::fs::remove_file(&tmp_path);
         let mut f = std::fs::OpenOptions::new()
@@ -494,7 +656,6 @@ fn write_file_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        use std::io::Write;
         let mut f = std::fs::File::create(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
@@ -504,7 +665,6 @@ fn write_file_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Atomically write an encrypted wallet file with strict `0600` owner-only permissions on Unix.
 fn write_wallet_secure(path: &Path, wf: &EncryptedWalletFile, force: bool) -> anyhow::Result<()> {
     if path.exists() && !force {
         anyhow::bail!(
@@ -522,12 +682,15 @@ fn wallet_cache_path(wallet_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Derive cache encryption keys from BOTH the unlocked wallet password master key AND view key.
 fn expand_cache_keys(
+    wallet_master: &[u8; 64],
     view_key_encoded: &str,
     nonce24: &[u8; 24],
 ) -> ([u8; 32], [u8; 12], [u8; 32]) {
     let mut s3 = Sha3_512::new();
-    s3.update(b"SKERV_WALLET_CACHE_V1_AES256_SHA3");
+    s3.update(b"SKERV_WALLET_CACHE_V2_AES256_SHA3");
+    s3.update(wallet_master);
     s3.update(view_key_encoded.as_bytes());
     let mut s3_out = s3.finalize();
     let mut k_aes = [0u8; 32];
@@ -539,7 +702,8 @@ fn expand_cache_keys(
     s3_out.zeroize();
 
     let mut b3 = blake3::Hasher::new();
-    b3.update(b"SKERV_WALLET_CACHE_V1_XCHACHA20_B3");
+    b3.update(b"SKERV_WALLET_CACHE_V2_XCHACHA20_B3");
+    b3.update(wallet_master);
     b3.update(view_key_encoded.as_bytes());
     let k_chacha = *b3.finalize().as_bytes();
     (k_aes, aes_nonce, k_chacha)
@@ -547,11 +711,13 @@ fn expand_cache_keys(
 
 fn encrypt_wallet_cache(
     cache: &WalletCachePlaintext,
+    wallet_master: &[u8; 64],
     view_key_encoded: &str,
 ) -> anyhow::Result<EncryptedWalletCacheFile> {
     let mut nonce = [0u8; 24];
     getrandom::fill(&mut nonce)?;
-    let (k_aes_raw, aes_nonce, k_chacha_raw) = expand_cache_keys(view_key_encoded, &nonce);
+    let (k_aes_raw, aes_nonce, k_chacha_raw) =
+        expand_cache_keys(wallet_master, view_key_encoded, &nonce);
     let k_aes = Zeroizing::new(k_aes_raw);
     let k_chacha = Zeroizing::new(k_chacha_raw);
 
@@ -570,7 +736,7 @@ fn encrypt_wallet_cache(
                 aad: cache.wallet_address.as_bytes(),
             },
         )
-        .map_err(|_| anyhow::anyhow!("wallet cache inner AES encryption failed"))?,
+        .map_err(|_| anyhow::anyhow!("wallet cache inner encryption failed"))?,
     );
 
     let chacha = XChaCha20Poly1305::new_from_slice(k_chacha.as_slice())
@@ -583,7 +749,7 @@ fn encrypt_wallet_cache(
                 aad: cache.wallet_address.as_bytes(),
             },
         )
-        .map_err(|_| anyhow::anyhow!("wallet cache outer XChaCha encryption failed"))?;
+        .map_err(|_| anyhow::anyhow!("wallet cache outer encryption failed"))?;
 
     Ok(EncryptedWalletCacheFile {
         version: WALLET_CACHE_VERSION,
@@ -594,6 +760,7 @@ fn encrypt_wallet_cache(
 
 fn decrypt_wallet_cache(
     enc: &EncryptedWalletCacheFile,
+    wallet_master: &[u8; 64],
     view_key_encoded: &str,
     expected_address: &str,
 ) -> anyhow::Result<WalletCachePlaintext> {
@@ -608,7 +775,8 @@ fn decrypt_wallet_cache(
     nonce.copy_from_slice(&nonce_bytes);
     let ciphertext = hex::decode(&enc.ciphertext_hex)?;
 
-    let (k_aes_raw, aes_nonce, k_chacha_raw) = expand_cache_keys(view_key_encoded, &nonce);
+    let (k_aes_raw, aes_nonce, k_chacha_raw) =
+        expand_cache_keys(wallet_master, view_key_encoded, &nonce);
     let k_aes = Zeroizing::new(k_aes_raw);
     let k_chacha = Zeroizing::new(k_chacha_raw);
 
@@ -652,43 +820,49 @@ fn decrypt_wallet_cache(
     if cache.aocl_frontier.leaf_count() != cache.aocl_leaves.len() as u64
         || cache.aocl_frontier.root() != cache.synced_aocl_root
     {
-        anyhow::bail!("wallet cache internal AOCL integrity check failed");
+        anyhow::bail!("wallet cache tree integrity check failed");
     }
     Ok(cache)
 }
 
 fn load_wallet_cache(
     cache_path: &Path,
+    wallet_master: &[u8; 64],
     view_key_encoded: &str,
     expected_address: &str,
 ) -> Option<WalletCachePlaintext> {
     let text = std::fs::read_to_string(cache_path).ok()?;
     let enc: EncryptedWalletCacheFile = serde_json::from_str(&text).ok()?;
-    decrypt_wallet_cache(&enc, view_key_encoded, expected_address).ok()
+    decrypt_wallet_cache(&enc, wallet_master, view_key_encoded, expected_address).ok()
 }
 
 fn save_wallet_cache(
     cache_path: &Path,
     cache: &WalletCachePlaintext,
+    wallet_master: &[u8; 64],
     view_key_encoded: &str,
 ) -> anyhow::Result<()> {
-    let enc = encrypt_wallet_cache(cache, view_key_encoded)?;
+    let enc = encrypt_wallet_cache(cache, wallet_master, view_key_encoded)?;
     let json = serde_json::to_vec(&enc)?;
     write_file_atomic_secure(cache_path, &json)
 }
 
-const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
-
-async fn fetch_archival_pages(
+/// Stream archival outputs page-by-page (constant page RAM, prints live progress on TTY).
+/// Returns `Ok(true)` if all pages were contiguous and consumed, `Ok(false)` if callback aborted.
+async fn stream_archival_pages<F>(
     client: &reqwest::Client,
     rpc_base: &str,
     from_height: u64,
     to_height: u64,
-) -> anyhow::Result<Vec<ArchivedStealthRecord>> {
-    let mut all_records: Vec<ArchivedStealthRecord> = Vec::new();
+    mut on_page: F,
+) -> anyhow::Result<bool>
+where
+    F: FnMut(Vec<ArchivedStealthRecord>) -> bool,
+{
     if from_height > to_height {
-        return Ok(all_records);
+        return Ok(true);
     }
+    let show_progress = io::stderr().is_terminal() && to_height.saturating_sub(from_height) >= 50;
     let mut cursor = from_height;
     while cursor <= to_height {
         let end = cursor
@@ -704,78 +878,88 @@ async fn fetch_archival_pages(
             .get("x-archival-last-height")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
-        let page: Vec<ArchivedStealthRecord> = resp.json().await?;
-        let last_h = server_last_h.or_else(|| page.last().map(|r| r.block_height));
-        all_records.extend(page);
-        let next_cursor = match last_h {
-            Some(h) if h < end => h.saturating_add(1),
-            _ => end.saturating_add(1),
+        let mut page: Vec<ArchivedStealthRecord> = resp.json().await?;
+        let last_h = server_last_h
+            .or_else(|| page.last().map(|r| r.block_height))
+            .unwrap_or(end);
+        page.sort_by_key(|r| r.aocl_leaf_index);
+        if !on_page(page) {
+            if show_progress {
+                eprintln!();
+            }
+            return Ok(false);
+        }
+        if show_progress {
+            eprint!("\rScanning blocks {last_h}/{to_height}...");
+            let _ = io::stderr().flush();
+        }
+        let next_cursor = if last_h < end {
+            last_h.saturating_add(1)
+        } else {
+            end.saturating_add(1)
         };
         if end == u64::MAX || next_cursor <= cursor {
             break;
         }
         cursor = next_cursor;
     }
-    Ok(all_records)
+    if show_progress {
+        eprintln!("\rScanning blocks {to_height}/{to_height}... done.");
+    }
+    Ok(true)
 }
 
-/// O(1)-RAM archival verification for `watch-balance` using `AoclFrontier` (1,280 B RAM).
-async fn fetch_consistent_archive_frontier(
+async fn check_nullifiers_privacy_padded(
     client: &reqwest::Client,
     rpc_base: &str,
-) -> anyhow::Result<(NodeStatus, Vec<ArchivedStealthRecord>)> {
-    for attempt in 0..3 {
-        let status: NodeStatus = client
-            .get(format!("{rpc_base}/status"))
+    nullifiers: &[String],
+) -> anyhow::Result<HashSet<String>> {
+    let mut spent_set: HashSet<String> = HashSet::new();
+    for chunk in nullifiers.chunks(2_048) {
+        let mut nf_list: Vec<String> = chunk.to_vec();
+        let decoy_count = nf_list.len().clamp(16, 512);
+        for _ in 0..decoy_count {
+            let mut rnd = [0u8; 32];
+            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
+            nf_list.push(hex::encode(rnd));
+        }
+        for i in (1..nf_list.len()).rev() {
+            let mut b = [0u8; 8];
+            getrandom::fill(&mut b).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
+            let j = (u64::from_le_bytes(b) as usize) % (i + 1);
+            nf_list.swap(i, j);
+        }
+        let spent_hex: Vec<String> = client
+            .post(format!("{rpc_base}/check_nullifiers"))
+            .json(&serde_json::json!({ "nullifiers": nf_list }))
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-
-        let mut all_records = fetch_archival_pages(client, rpc_base, 0, status.height).await?;
-        all_records.sort_by_key(|r| r.aocl_leaf_index);
-        let mut frontier = AoclFrontier::new();
-        let mut contiguous = true;
-        for (idx, rec) in all_records.iter().enumerate() {
-            if rec.aocl_leaf_index != idx as u64 {
-                contiguous = false;
-                break;
-            }
-            frontier.append(rec.output.commitment);
-        }
-
-        let expected_root = Hash::from_hex(&status.aocl_root)?;
-        if !contiguous || frontier.root() != expected_root {
-            if attempt < 2 {
-                continue;
-            }
-            anyhow::bail!(
-                "archival AOCL root mismatch (node may be pruned or mid-reorg): local={} node={}",
-                frontier.root(),
-                expected_root
-            );
-        }
-        return Ok((status, all_records));
+        spent_set.extend(spent_hex);
     }
-    unreachable!()
+    Ok(spent_set)
 }
 
-async fn scan_owned_notes(
+/// Synchronize owned notes via encrypted incremental cache + streaming page-by-page fallback.
+/// Returns `(status, all_owned_notes_with_spent_flag, optional_merkle_tree)`.
+async fn sync_owned_notes(
     client: &reqwest::Client,
     rpc_base: &str,
     keys: &StealthWalletKeys,
+    wallet_master: &[u8; 64],
     wallet_path: &Path,
     use_cache: bool,
     build_merkle_tree: bool,
-) -> anyhow::Result<(NodeStatus, Vec<OwnedNote>, Option<LocalAoclTree>)> {
+) -> anyhow::Result<(NodeStatus, Vec<(OwnedNote, bool)>, Option<LocalAoclTree>)> {
     let my_addr = keys.public_address().encode();
     let vk_enc = Zeroizing::new(keys.view_keys().encode());
     let scanner = keys.scanner();
     let cache_path = wallet_cache_path(wallet_path);
 
     let mut cached: Option<WalletCachePlaintext> = if use_cache {
-        load_wallet_cache(&cache_path, vk_enc.as_str(), &my_addr)
+        load_wallet_cache(&cache_path, wallet_master, vk_enc.as_str(), &my_addr)
     } else {
         None
     };
@@ -791,36 +975,38 @@ async fn scan_owned_notes(
             .await?;
         let expected_root = Hash::from_hex(&status.aocl_root)?;
 
-        // Fast path: incremental sync from encrypted local cache (auto-heals cleanly on any reorg!)
+        // Fast path: incremental sync from encrypted local cache (auto-recovers on reorg)
         if let Some(mut state) = cached.take() {
             if state.synced_height <= status.height {
                 let mut incremental_ok = true;
                 if state.synced_height < status.height {
                     if let Some(start_h) = state.synced_height.checked_add(1) {
-                        let mut delta =
-                            fetch_archival_pages(client, rpc_base, start_h, status.height).await?;
-                        delta.sort_by_key(|r| r.aocl_leaf_index);
-                        for rec in delta {
-                            let expected_idx = state.aocl_leaves.len() as u64;
-                            if rec.aocl_leaf_index != expected_idx {
-                                incremental_ok = false;
-                                break;
-                            }
-                            state.aocl_frontier.append(rec.output.commitment);
-                            state.aocl_leaves.push(rec.output.commitment);
-                            if let Ok(Some((note, owner_pk))) =
-                                scanner.try_scan_output(&rec.output)
-                            {
-                                if note.amount > 0 {
-                                    state.owned_notes.push(CachedOwnedNote {
-                                        commitment: rec.output.commitment,
-                                        note,
-                                        owner_pk,
-                                        aocl_leaf_index: expected_idx,
-                                    });
+                        incremental_ok =
+                            stream_archival_pages(client, rpc_base, start_h, status.height, |page| {
+                                for rec in page {
+                                    let expected_idx = state.aocl_leaves.len() as u64;
+                                    if rec.aocl_leaf_index != expected_idx {
+                                        return false;
+                                    }
+                                    state.aocl_frontier.append(rec.output.commitment);
+                                    state.aocl_leaves.push(rec.output.commitment);
+                                    if let Ok(Some((note, owner_pk))) =
+                                        scanner.try_scan_output(&rec.output)
+                                    {
+                                        if note.amount > 0 {
+                                            state.owned_notes.push(CachedOwnedNote {
+                                                block_height: rec.block_height,
+                                                commitment: rec.output.commitment,
+                                                note,
+                                                owner_pk,
+                                                aocl_leaf_index: expected_idx,
+                                            });
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                                true
+                            })
+                            .await?;
                     } else {
                         incremental_ok = false;
                     }
@@ -832,7 +1018,9 @@ async fn scan_owned_notes(
                     state.synced_height = status.height;
                     state.synced_aocl_root = expected_root;
                     if use_cache && changed {
-                        if let Err(e) = save_wallet_cache(&cache_path, &state, vk_enc.as_str()) {
+                        if let Err(e) =
+                            save_wallet_cache(&cache_path, &state, wallet_master, vk_enc.as_str())
+                        {
                             eprintln!("Warning: could not update wallet cache: {e}");
                         }
                     }
@@ -842,40 +1030,41 @@ async fn scan_owned_notes(
             }
         }
 
-        // Full fallback scan from Block 0 (first run, --no-cache, or post-reorg auto-recovery)
-        let mut all_records = fetch_archival_pages(client, rpc_base, 0, status.height).await?;
-        all_records.sort_by_key(|r| r.aocl_leaf_index);
+        // Full streaming scan from block 0 (first run, --no-cache, or post-reorg recovery)
         let mut frontier = AoclFrontier::new();
-        let mut leaves = Vec::with_capacity(all_records.len());
-        let mut owned_cached = Vec::new();
-        let mut contiguous = true;
+        let mut leaves: Vec<Hash> = Vec::new();
+        let mut owned_cached: Vec<CachedOwnedNote> = Vec::new();
 
-        for rec in all_records {
-            let expected_idx = leaves.len() as u64;
-            if rec.aocl_leaf_index != expected_idx {
-                contiguous = false;
-                break;
-            }
-            frontier.append(rec.output.commitment);
-            leaves.push(rec.output.commitment);
-            if let Ok(Some((note, owner_pk))) = scanner.try_scan_output(&rec.output) {
-                if note.amount > 0 {
-                    owned_cached.push(CachedOwnedNote {
-                        commitment: rec.output.commitment,
-                        note,
-                        owner_pk,
-                        aocl_leaf_index: expected_idx,
-                    });
+        let contiguous = stream_archival_pages(client, rpc_base, 0, status.height, |page| {
+            for rec in page {
+                let expected_idx = leaves.len() as u64;
+                if rec.aocl_leaf_index != expected_idx {
+                    return false;
+                }
+                frontier.append(rec.output.commitment);
+                leaves.push(rec.output.commitment);
+                if let Ok(Some((note, owner_pk))) = scanner.try_scan_output(&rec.output) {
+                    if note.amount > 0 {
+                        owned_cached.push(CachedOwnedNote {
+                            block_height: rec.block_height,
+                            commitment: rec.output.commitment,
+                            note,
+                            owner_pk,
+                            aocl_leaf_index: expected_idx,
+                        });
+                    }
                 }
             }
-        }
+            true
+        })
+        .await?;
 
         if !contiguous || frontier.root() != expected_root {
             if attempt < 2 {
                 continue;
             }
             anyhow::bail!(
-                "archival AOCL root mismatch (node may be pruned or mid-reorg): local={} node={}",
+                "output commitment tree root mismatch (node may be pruned or mid-reorg): local={} node={}",
                 frontier.root(),
                 expected_root
             );
@@ -891,7 +1080,9 @@ async fn scan_owned_notes(
             owned_notes: owned_cached,
         };
         if use_cache {
-            if let Err(e) = save_wallet_cache(&cache_path, &fresh_state, vk_enc.as_str()) {
+            if let Err(e) =
+                save_wallet_cache(&cache_path, &fresh_state, wallet_master, vk_enc.as_str())
+            {
                 eprintln!("Warning: could not save wallet cache: {e}");
             }
         }
@@ -908,71 +1099,48 @@ async fn scan_owned_notes(
             tree.append(*c);
         }
         if tree.root() != state.synced_aocl_root {
-            anyhow::bail!("internal AOCL tree root mismatch");
+            anyhow::bail!("local output commitment tree root mismatch");
         }
         Some(tree)
     } else {
         None
     };
 
-    let mut spend_secret = keys.spend_secret_bytes();
+    let mut spend_secret = Zeroizing::new(keys.spend_secret_bytes());
     let mut candidates = Vec::with_capacity(state.owned_notes.len());
+    let mut nf_hexes = Vec::with_capacity(state.owned_notes.len());
     for cnote in state.owned_notes {
         let rr = NullifierAcc::build_real_removal_record(
             &cnote.commitment,
             cnote.aocl_leaf_index,
             &spend_secret,
         );
+        let nf_hex = rr.nullifier_commitment.to_hex();
+        nf_hexes.push(nf_hex.clone());
         candidates.push((
-            rr.nullifier_commitment.to_hex(),
+            nf_hex,
             OwnedNote {
+                block_height: cnote.block_height,
                 commitment: cnote.commitment,
                 note: cnote.note,
                 owner_pk: cnote.owner_pk,
-                spend_secret,
+                spend_secret: *spend_secret,
                 aocl_leaf_index: cnote.aocl_leaf_index,
             },
         ));
     }
     spend_secret.zeroize();
 
-    // Privacy-hardened nullifier check: pad every RPC batch with random decoy nullifiers
-    // and shuffle order to obscure wallet note clustering against remote archival RPCs!
-    let mut spent_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for chunk in candidates.chunks(2_048) {
-        let mut nf_list: Vec<String> = chunk.iter().map(|(nf, _)| nf.clone()).collect();
-        let decoy_count = (nf_list.len()).clamp(16, 512);
-        for _ in 0..decoy_count {
-            let mut rnd = [0u8; 32];
-            if getrandom::fill(&mut rnd).is_ok() {
-                nf_list.push(hex::encode(rnd));
-            }
-        }
-        // Shuffle query order using CSPRNG bytes
-        for i in (1..nf_list.len()).rev() {
-            let mut b = [0u8; 8];
-            let _ = getrandom::fill(&mut b);
-            let j = (u64::from_le_bytes(b) as usize) % (i + 1);
-            nf_list.swap(i, j);
-        }
-        let spent_hex: Vec<String> = client
-            .post(format!("{rpc_base}/check_nullifiers"))
-            .json(&serde_json::json!({ "nullifiers": nf_list }))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        spent_set.extend(spent_hex);
-    }
-
-    let owned: Vec<OwnedNote> = candidates
+    let spent_set = check_nullifiers_privacy_padded(client, rpc_base, &nf_hexes).await?;
+    let all_notes: Vec<(OwnedNote, bool)> = candidates
         .into_iter()
-        .filter(|(nf, _)| !spent_set.contains(nf))
-        .map(|(_, note)| note)
+        .map(|(nf, note)| {
+            let is_spent = spent_set.contains(&nf);
+            (note, is_spent)
+        })
         .collect();
 
-    Ok((status, owned, local_aocl))
+    Ok((status, all_notes, local_aocl))
 }
 
 #[tokio::main]
@@ -981,46 +1149,59 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Init { force } => {
-            let pw = require_password(&cli.password)?;
-            let mut entropy = [0u8; 32];
-            getrandom::fill(&mut entropy)?;
-            let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)?;
-            entropy.zeroize();
-            let mut phrase = mnemonic.to_string();
-            let mut seed = mnemonic.to_seed("");
-            let keys = StealthWalletKeys::from_master_seed(&seed);
+            let pw = resolve_password(&cli.password, true)?;
+            let mut entropy = Zeroizing::new([0u8; 32]);
+            getrandom::fill(entropy.as_mut())?;
+            let mnemonic = Mnemonic::from_entropy_in(Language::English, entropy.as_slice())?;
+            let phrase = Zeroizing::new(mnemonic.to_string());
+            let mut seed = Zeroizing::new(mnemonic.to_seed(""));
+            let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
             let address = keys.public_address().encode();
 
-            let wf = encrypt_wallet_file(&phrase, &address, &pw)?;
+            let wf = encrypt_wallet_file(phrase.as_str(), &address, pw.as_str())?;
             write_wallet_secure(&cli.wallet, &wf, force)?;
             let _ = std::fs::remove_file(wallet_cache_path(&cli.wallet));
 
-            println!(
-                "Encrypted NIST Level 5 wallet created offline (Argon2id 128MiB/t4 + Dual-AEAD) at {}",
-                cli.wallet.display()
-            );
-            println!("24-Word Seed Phrase (STORE SAFELY OFFLINE):\n  {phrase}");
-            println!("ML-KEM-1024 Stealth Address:\n  {address}");
-            phrase.zeroize();
+            println!("Wallet saved to {}", cli.wallet.display());
+            println!("\n24-word seed phrase (write down and store offline):");
+            print_mnemonic_grid(phrase.as_str());
+            println!("\nAddress:\n{address}");
         }
 
-        Commands::Recover { mnemonic, force } => {
-            let pw = require_password(&cli.password)?;
-            let parsed = Mnemonic::parse_in_normalized(Language::English, &mnemonic)?;
-            let mut seed = parsed.to_seed("");
-            let keys = StealthWalletKeys::from_master_seed(&seed);
+        Commands::Recover {
+            ref mnemonic,
+            force,
+        } => {
+            let phrase = match mnemonic {
+                Some(m) => {
+                    eprintln!(
+                        "Warning: passing --mnemonic on the command line may expose it in shell history or process lists."
+                    );
+                    Zeroizing::new(m.clone())
+                }
+                None => read_hidden_line("24-word seed phrase: ")?,
+            };
+            let parsed = Mnemonic::parse_in_normalized(Language::English, phrase.as_str())?;
+            if parsed.word_count() != 24 {
+                anyhow::bail!(
+                    "expected a 24-word BIP-39 seed phrase (got {} words)",
+                    parsed.word_count()
+                );
+            }
+            let pw = resolve_password(&cli.password, true)?;
+            let mut seed = Zeroizing::new(parsed.to_seed(""));
+            let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
             let address = keys.public_address().encode();
 
-            let wf = encrypt_wallet_file(&parsed.to_string(), &address, &pw)?;
+            let norm_phrase = Zeroizing::new(parsed.to_string());
+            let wf = encrypt_wallet_file(norm_phrase.as_str(), &address, pw.as_str())?;
             write_wallet_secure(&cli.wallet, &wf, force)?;
             let _ = std::fs::remove_file(wallet_cache_path(&cli.wallet));
-            println!(
-                "Wallet recovered and encrypted (mode 0600) at {}",
-                cli.wallet.display()
-            );
-            println!("ML-KEM-1024 Stealth Address:\n  {address}");
+
+            println!("Wallet recovered to {}", cli.wallet.display());
+            println!("Address:\n{address}");
         }
 
         Commands::Address => {
@@ -1029,47 +1210,110 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Commands::ExportViewKey => {
-            let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
-            println!("{}", keys.view_keys().encode());
+            let (_, keys, _) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let vk = Zeroizing::new(keys.view_keys().encode());
+            println!("{}", vk.as_str());
         }
 
         Commands::WatchBalance { ref view_key } => {
-            let vk = StealthViewKeys::decode(view_key)?;
+            let vk_input = match view_key {
+                Some(v) => {
+                    eprintln!(
+                        "Warning: passing --view-key on the command line may expose it in shell history or process lists."
+                    );
+                    Zeroizing::new(v.clone())
+                }
+                None => read_hidden_line("Watch-only key (skrvview1...): ")?,
+            };
+            let vk = StealthViewKeys::decode(vk_input.as_str())?;
             let scanner = vk.scanner();
             let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, all_records) = fetch_consistent_archive_frontier(&client, &rpc_base).await?;
-            let mut count = 0usize;
-            let mut unlocked = 0u64;
-            let mut locked = 0u64;
-            for rec in &all_records {
-                if let Ok(Some((note, _))) = scanner.try_scan_output(&rec.output) {
-                    if note.amount > 0 {
-                        count += 1;
-                        if status.height >= note.unlock_height {
-                            unlocked = unlocked.saturating_add(note.amount);
-                        } else {
-                            locked = locked.saturating_add(note.amount);
+
+            let mut done = None;
+            for attempt in 0..3 {
+                let status: NodeStatus = client
+                    .get(format!("{rpc_base}/status"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let expected_root = Hash::from_hex(&status.aocl_root)?;
+
+                let mut frontier = AoclFrontier::new();
+                let mut expected_idx = 0u64;
+                let mut count = 0usize;
+                let mut unlocked = 0u64;
+                let mut locked = 0u64;
+
+                let contiguous =
+                    stream_archival_pages(&client, &rpc_base, 0, status.height, |page| {
+                        for rec in page {
+                            if rec.aocl_leaf_index != expected_idx {
+                                return false;
+                            }
+                            expected_idx += 1;
+                            frontier.append(rec.output.commitment);
+                            if let Ok(Some((note, _))) = scanner.try_scan_output(&rec.output) {
+                                if note.amount > 0 {
+                                    count += 1;
+                                    if status.height >= note.unlock_height {
+                                        unlocked = unlocked.saturating_add(note.amount);
+                                    } else {
+                                        locked = locked.saturating_add(note.amount);
+                                    }
+                                }
+                            }
                         }
+                        true
+                    })
+                    .await?;
+
+                if !contiguous || frontier.root() != expected_root {
+                    if attempt < 2 {
+                        continue;
                     }
+                    anyhow::bail!(
+                        "output commitment tree root mismatch (node may be pruned or mid-reorg): local={} node={}",
+                        frontier.root(),
+                        expected_root
+                    );
                 }
+                done = Some((status.height, count, unlocked, locked));
+                break;
             }
-            println!("Watch-Only Scan (Cold Storage — Zero Spend Capability)");
-            println!("Chain Height:      {}", status.height);
-            println!("Incoming Notes:    {}", count);
-            println!("Incoming Unlocked: {} SKRV", format_skrv(unlocked));
-            println!("Incoming Locked:   {} SKRV", format_skrv(locked));
+
+            let (height, count, unlocked, locked) = done.unwrap();
+            println!("Watch-only scan (incoming outputs only; spent outputs are not tracked):");
+            println!("Chain height:      {height}");
+            println!("Incoming notes:    {count}");
+            println!("Incoming unlocked: {} SKRV", format_skrv(unlocked));
+            println!("Incoming locked:   {} SKRV", format_skrv(locked));
         }
 
         Commands::Balance => {
-            let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, owned, _) =
-                scan_owned_notes(&client, &rpc_base, &keys, &cli.wallet, !cli.no_cache, false)
-                    .await?;
+            let (status, all_notes, _) = sync_owned_notes(
+                &client,
+                &rpc_base,
+                &keys,
+                &master,
+                &cli.wallet,
+                !cli.no_cache,
+                false,
+            )
+            .await?;
+
+            let mut unspent_count = 0usize;
             let mut mature: u64 = 0;
             let mut immature: u64 = 0;
             let mut mature_amounts: Vec<u64> = Vec::new();
-            for n in &owned {
+            for (n, is_spent) in &all_notes {
+                if *is_spent {
+                    continue;
+                }
+                unspent_count += 1;
                 if status.height >= n.note.unlock_height {
                     mature = mature.saturating_add(n.note.amount);
                     mature_amounts.push(n.note.amount);
@@ -1079,38 +1323,85 @@ async fn main() -> anyhow::Result<()> {
             }
             mature_amounts.sort_unstable_by(|a, b| b.cmp(a));
             let max_single_tx: u64 = mature_amounts.iter().take(2).copied().sum();
-            println!("Chain Height:     {}", status.height);
-            println!("Owned Notes:      {} ({} mature)", owned.len(), mature_amounts.len());
-            println!("Mature Balance:   {} SKRV", format_skrv(mature));
-            println!("Immature Balance: {} SKRV", format_skrv(immature));
+            println!("Chain height:     {}", status.height);
+            println!("Unspent notes:    {} ({} mature)", unspent_count, mature_amounts.len());
+            println!("Mature balance:   {} SKRV", format_skrv(mature));
+            println!("Locked balance:   {} SKRV", format_skrv(immature));
+            println!("Current fee:      {} SKRV", format_skrv(status.uniform_fee));
             if mature_amounts.len() > 2 {
                 println!(
-                    "Max 1-Tx Spend:   {} SKRV (run `skrv-cli consolidate` to merge notes)",
+                    "Max 1-tx spend:   {} SKRV (run `skrv-cli consolidate` to merge notes)",
                     format_skrv(max_single_tx)
                 );
             }
         }
 
-        Commands::Consolidate { ref max_fee } => {
-            let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
+        Commands::History => {
+            let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let (client, rpc_base) = build_rpc_client(&cli)?;
+            let (status, all_notes, _) = sync_owned_notes(
+                &client,
+                &rpc_base,
+                &keys,
+                &master,
+                &cli.wallet,
+                !cli.no_cache,
+                false,
+            )
+            .await?;
+
+            println!("Chain height: {}", status.height);
+            if all_notes.is_empty() {
+                println!("No notes found.");
+                return Ok(());
+            }
+            println!("{:<10} {:<10} {:>18}  {}", "Block", "Unlock", "Amount (SKRV)", "Status");
+            for (n, is_spent) in &all_notes {
+                let state_str = if *is_spent {
+                    "spent"
+                } else if status.height >= n.note.unlock_height {
+                    "unspent (mature)"
+                } else {
+                    "unspent (locked)"
+                };
+                println!(
+                    "{:<10} {:<10} {:>18}  {}",
+                    n.block_height,
+                    n.note.unlock_height,
+                    format_skrv(n.note.amount),
+                    state_str
+                );
+            }
+        }
+
+        Commands::Consolidate { ref max_fee, yes } => {
+            let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let max_fee_atomic = parse_skrv_amount(max_fee)?;
             let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, owned, local_aocl_opt) =
-                scan_owned_notes(&client, &rpc_base, &keys, &cli.wallet, !cli.no_cache, true)
-                    .await?;
+            let (status, all_notes, local_aocl_opt) = sync_owned_notes(
+                &client,
+                &rpc_base,
+                &keys,
+                &master,
+                &cli.wallet,
+                !cli.no_cache,
+                true,
+            )
+            .await?;
             let local_aocl =
-                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local AOCL tree"))?;
+                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local commitment tree"))?;
             let fee = status.uniform_fee;
             if fee > max_fee_atomic {
                 anyhow::bail!(
-                    "node uniform fee ({} SKRV) exceeds --max-fee ({} SKRV)",
+                    "node fee ({} SKRV) exceeds --max-fee ({} SKRV)",
                     format_skrv(fee),
                     format_skrv(max_fee_atomic)
                 );
             }
-            let mut mature_notes: Vec<&OwnedNote> = owned
+            let mut mature_notes: Vec<&OwnedNote> = all_notes
                 .iter()
-                .filter(|n| status.height >= n.note.unlock_height)
+                .filter(|(n, spent)| !*spent && status.height >= n.note.unlock_height)
+                .map(|(n, _)| n)
                 .collect();
             mature_notes.sort_by(|a, b| b.note.amount.cmp(&a.note.amount));
             if mature_notes.len() < 2 {
@@ -1122,6 +1413,17 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::bail!("combined note value does not cover fee ({} SKRV)", format_skrv(fee));
             }
             let merged = in_sum - fee;
+            let summary = format!(
+                "Consolidate 2 notes:\n  Inputs: {} SKRV\n  Fee:    {} SKRV\n  Output: {} SKRV (locked for {} blocks)",
+                format_skrv(in_sum),
+                format_skrv(fee),
+                format_skrv(merged),
+                MIN_OUTPUT_UNLOCK_OFFSET
+            );
+            if !confirm_action(&summary, yes)? {
+                println!("Cancelled.");
+                return Ok(());
+            }
             let my_addr = keys.public_address();
             broadcast_2in_2out_tx(
                 &client,
@@ -1142,32 +1444,40 @@ async fn main() -> anyhow::Result<()> {
             ref to,
             ref amount,
             ref max_fee,
+            yes,
         } => {
-            let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let recipient = StealthAddress::decode(to)?;
             let send_atomic = parse_skrv_amount(amount)?;
             let max_fee_atomic = parse_skrv_amount(max_fee)?;
             let (client, rpc_base) = build_rpc_client(&cli)?;
 
-            let (status, owned, local_aocl_opt) =
-                scan_owned_notes(&client, &rpc_base, &keys, &cli.wallet, !cli.no_cache, true)
-                    .await?;
+            let (status, all_notes, local_aocl_opt) = sync_owned_notes(
+                &client,
+                &rpc_base,
+                &keys,
+                &master,
+                &cli.wallet,
+                !cli.no_cache,
+                true,
+            )
+            .await?;
             let local_aocl =
-                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local AOCL tree"))?;
+                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local commitment tree"))?;
             let fee = status.uniform_fee;
             if fee > max_fee_atomic {
                 anyhow::bail!(
-                    "node uniform fee ({} SKRV) exceeds --max-fee ({} SKRV); pass a higher --max-fee if intentional",
+                    "node fee ({} SKRV) exceeds --max-fee ({} SKRV); pass a higher --max-fee if intended",
                     format_skrv(fee),
                     format_skrv(max_fee_atomic)
                 );
             }
             let required = send_atomic.saturating_add(fee);
 
-            // Largest-first coin selection ensures dust notes never block spending larger mature notes.
-            let mut mature_notes: Vec<&OwnedNote> = owned
+            let mut mature_notes: Vec<&OwnedNote> = all_notes
                 .iter()
-                .filter(|n| status.height >= n.note.unlock_height)
+                .filter(|(n, spent)| !*spent && status.height >= n.note.unlock_height)
+                .map(|(n, _)| n)
                 .collect();
             mature_notes.sort_by(|a, b| b.note.amount.cmp(&a.note.amount));
 
@@ -1198,6 +1508,19 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let change = in_sum - required;
+            let summary = format!(
+                "Transaction summary:\n  To:     {}\n  Amount: {} SKRV\n  Fee:    {} SKRV\n  Change: {} SKRV\n  Total:  {} SKRV",
+                short_addr(to),
+                format_skrv(send_atomic),
+                format_skrv(fee),
+                format_skrv(change),
+                format_skrv(required),
+            );
+            if !confirm_action(&summary, yes)? {
+                println!("Cancelled.");
+                return Ok(());
+            }
+
             let my_addr = keys.public_address();
             broadcast_2in_2out_tx(
                 &client,
@@ -1238,8 +1561,7 @@ async fn broadcast_2in_2out_tx(
     let (o_change, n_change, pk_change) =
         change_addr.create_stealth_output(change_amount, unlock_h)?;
 
-    // Randomize output slot order (50/50) so recipients cannot identify which output is change!
-    let ((out0, note0, pk0), (out1, note1, pk1)) = if random_bool() {
+    let ((out0, note0, pk0), (out1, note1, pk1)) = if random_bool()? {
         ((o_primary, n_primary, pk_primary), (o_change, n_change, pk_change))
     } else {
         ((o_change, n_change, pk_change), (o_primary, n_primary, pk_primary))
@@ -1287,8 +1609,7 @@ async fn broadcast_2in_2out_tx(
 
     let (i0, w0) = make_input(chosen.first())?;
     let (i1, w1) = make_input(chosen.get(1))?;
-    // Randomize input slot order (50/50) so dummy vs real slot position is never deterministic!
-    let ((tx_in0, w_in0), (tx_in1, w_in1)) = if random_bool() {
+    let ((tx_in0, w_in0), (tx_in1, w_in1)) = if random_bool()? {
         ((i0, w0), (i1, w1))
     } else {
         ((i1, w1), (i0, w0))
@@ -1334,6 +1655,7 @@ async fn broadcast_2in_2out_tx(
         fee,
     };
 
+    eprintln!("Generating STARK proof...");
     let proof = StarkProver::prove(&pub_inputs, &witness, merkle_store)?;
     let tx = Transaction {
         version: 1,
@@ -1364,7 +1686,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_paranoid_argon2id_xchacha20_wallet_encryption_and_tamper_rejection() {
+    fn test_wallet_encryption_and_tamper_rejection() {
         let mut entropy = [42u8; 32];
         let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy).unwrap();
         entropy.zeroize();
@@ -1374,14 +1696,18 @@ mod tests {
         let addr = keys.public_address().encode();
 
         let wf = encrypt_wallet_file(&phrase, &addr, "strong-passphrase-123").unwrap();
-        assert_eq!(wf.version, 3);
-        assert_eq!(wf.salt_hex.len(), 64); // 32-byte salt
+        assert_eq!(wf.version, WALLET_FILE_VERSION);
+        assert_eq!(wf.salt_hex.len(), 64);
         let json = serde_json::to_string(&wf).unwrap();
         assert!(!json.contains(phrase.split_whitespace().next().unwrap()));
 
-        let recovered = decrypt_wallet_file(&wf, "strong-passphrase-123").unwrap();
+        let (recovered, _) = decrypt_wallet_file(&wf, "strong-passphrase-123").unwrap();
         assert_eq!(recovered.public_address().encode(), addr);
         assert!(decrypt_wallet_file(&wf, "wrong-password").is_err());
+
+        let mut old_ver = encrypt_wallet_file(&phrase, &addr, "strong-passphrase-123").unwrap();
+        old_ver.version = 1;
+        assert!(decrypt_wallet_file(&old_ver, "strong-passphrase-123").is_err());
 
         let mut tampered = wf;
         tampered.address.push('0');
@@ -1409,6 +1735,7 @@ mod tests {
         let keys = StealthWalletKeys::from_master_seed(b"wallet-cache-test-seed-material!!");
         let addr = keys.public_address().encode();
         let vk_enc = keys.view_keys().encode();
+        let master = [0x5Au8; 64];
 
         let (out0, note0, pk0) = keys.public_address().create_stealth_output(123_456, 61).unwrap();
         let mut frontier = AoclFrontier::new();
@@ -1423,33 +1750,39 @@ mod tests {
             aocl_frontier: frontier,
             aocl_leaves: vec![out0.commitment],
             owned_notes: vec![CachedOwnedNote {
+                block_height: 1,
                 commitment: out0.commitment,
-                note: note0.clone(),
+                note: note0,
                 owner_pk: pk0,
                 aocl_leaf_index: idx,
             }],
         };
 
-        let enc = encrypt_wallet_cache(&state, &vk_enc).unwrap();
-        let dec = decrypt_wallet_cache(&enc, &vk_enc, &addr).unwrap();
+        let enc = encrypt_wallet_cache(&state, &master, &vk_enc).unwrap();
+        let dec = decrypt_wallet_cache(&enc, &master, &vk_enc, &addr).unwrap();
         assert_eq!(dec.synced_height, 1);
         assert_eq!(dec.synced_aocl_root, root);
         assert_eq!(dec.aocl_leaves.len(), 1);
         assert_eq!(dec.owned_notes.len(), 1);
         assert_eq!(dec.owned_notes[0].note.amount, 123_456);
+        assert_eq!(dec.owned_notes[0].block_height, 1);
+
+        // Wrong wallet password master key MUST fail (even with leaked view key!)
+        let wrong_master = [0xA5u8; 64];
+        assert!(decrypt_wallet_cache(&enc, &wrong_master, &vk_enc, &addr).is_err());
 
         // Wrong address (AAD mismatch) MUST fail
-        assert!(decrypt_wallet_cache(&enc, &vk_enc, "skrv1wrong").is_err());
+        assert!(decrypt_wallet_cache(&enc, &master, &vk_enc, "skrv1wrong").is_err());
 
         // Wrong view key MUST fail
         let other = StealthWalletKeys::from_master_seed(b"other-wallet-cache-seed-material!");
-        assert!(decrypt_wallet_cache(&enc, &other.view_keys().encode(), &addr).is_err());
+        assert!(decrypt_wallet_cache(&enc, &master, &other.view_keys().encode(), &addr).is_err());
 
         // Tampered ciphertext MUST fail
         let mut tampered = enc;
         let mut raw_ct = hex::decode(&tampered.ciphertext_hex).unwrap();
         raw_ct[0] ^= 0x01;
         tampered.ciphertext_hex = hex::encode(raw_ct);
-        assert!(decrypt_wallet_cache(&tampered, &vk_enc, &addr).is_err());
+        assert!(decrypt_wallet_cache(&tampered, &master, &vk_enc, &addr).is_err());
     }
 }

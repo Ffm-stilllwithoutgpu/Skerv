@@ -1,13 +1,9 @@
-//! `libp2p` Dual-Transport Swarm with NIST Level 5 Post-Quantum Stem Encryption:
-//! - Clearnet fast path: QUIC (UDP, encrypted, multiplexed)
-//! - Tor / I2P compatible path: TCP + Noise + Yamux over RFC 1928 SOCKS5 (`--proxy` / `--tor`)
-//! - **Post-Quantum P2P Stem Envelope (`ML-KEM-1024` +
-//!   Cascaded `AES-256-GCM-SIV + XChaCha20-Poly1305`)**:
-//!   Every node generates an ephemeral NIST Level 5 `ML-KEM-1024` keypair on startup,
-//!   exchanges public keys on connect, and encrypts Dandelion++ Stem relays inside an
-//!   independent PQ envelope — defeating "Harvest Now, Decrypt Later" even if classical
-//!   Noise/X25519 were broken!
-//! - **Bitcoin-Core-style Peer Misbehavior Scoring & 24-Hour Auto-Ban** + strict inbound/outbound caps.
+//! `libp2p` dual-transport P2P swarm:
+//! - Clearnet: QUIC and TCP + Noise + Yamux.
+//! - Proxy / Tor mode (`--proxy` / `--tor`): TCP + Noise + Yamux over RFC 1928 SOCKS5 only.
+//! - Dandelion++ stem relays encrypted with ephemeral `ML-KEM-1024` + AES-256-GCM-SIV + XChaCha20-Poly1305.
+//! - Pre-handshake connection limits, validate-before-forward gossipsub, tried/new peer split,
+//!   per-peer request rate limiting, and misbehavior scoring.
 
 use crate::anti_eclipse::{
     classify_multiaddr, extract_ipv4, extract_ipv6, is_valid_pex_addr, PeerClass, PeerGuard,
@@ -22,7 +18,7 @@ use aes_gcm_siv::{
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use futures::StreamExt;
 use libp2p::{
-    gossipsub, identify, kad, multiaddr::Protocol, noise, ping,
+    connection_limits, gossipsub, identify, kad, multiaddr::Protocol, noise, ping,
     request_response::{self, ProtocolSupport},
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
@@ -33,18 +29,87 @@ use ml_kem::{
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
-use skerv_core::{Block, BlockHeader, Hash, Network, Transaction, MAX_WIRE_MESSAGE_SIZE};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::Duration;
+use skerv_core::{
+    Block, BlockHeader, Hash, Network, Transaction, MAX_INBOUND_PEERS, MAX_OUTBOUND_PEERS,
+    MAX_WIRE_MESSAGE_SIZE,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
+pub use gossipsub::MessageAcceptance as GossipAcceptance;
+pub use gossipsub::MessageId as GossipMessageId;
+
 const P2P_MLKEM1024_EK_LEN: usize = 1568;
 const P2P_MLKEM1024_CT_LEN: usize = 1568;
+const MAX_UNVERIFIED_NEW_ADDRS: usize = 1_024;
+const MAX_RATE_TRACKED_KEYS: usize = 4_096;
+const RATE_WINDOW_SECS: u64 = 60;
 
-/// Ephemeral per-session NIST Level 5 (`ML-KEM-1024`) P2P identity.
+const RATE_GET_HEADERS: u8 = 0;
+const RATE_GET_BLOCKS: u8 = 1;
+const RATE_GET_PEERS: u8 = 2;
+const RATE_PQ_KEY_EXCHANGE: u8 = 3;
+const RATE_STEM_RELAY: u8 = 4;
+
+fn load_or_create_node_key(peers_dat_path: &Path) -> libp2p::identity::Keypair {
+    let key_path = peers_dat_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("node.key"))
+        .unwrap_or_else(|| PathBuf::from("node.key"));
+
+    if let Ok(bytes) = std::fs::read(&key_path) {
+        if let Ok(kp) = libp2p::identity::Keypair::from_protobuf_encoding(&bytes) {
+            return kp;
+        }
+    }
+
+    let kp = libp2p::identity::Keypair::generate_ed25519();
+    if let Ok(encoded) = kp.to_protobuf_encoding() {
+        if let Some(parent) = key_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let mut tmp_os = key_path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::remove_file(&tmp_path);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)
+            {
+                if f.write_all(&encoded).is_ok() && f.sync_all().is_ok() {
+                    drop(f);
+                    let _ = std::fs::rename(&tmp_path, &key_path);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+                if f.write_all(&encoded).is_ok() && f.sync_all().is_ok() {
+                    drop(f);
+                    let _ = std::fs::rename(&tmp_path, &key_path);
+                }
+            }
+        }
+    }
+    kp
+}
+
+/// Ephemeral per-session `ML-KEM-1024` keypair for P2P stem encryption.
 struct PqP2pIdentity {
     mlkem_dk: DecapsulationKey<MlKem1024>,
     public_ek: Vec<u8>,
@@ -268,25 +333,19 @@ pub enum SyncRequest {
         magic: [u8; 4],
         hashes: Vec<Hash>,
     },
-    /// Ephemeral NIST Level 5 ML-KEM-1024 public key exchange for PQ stem encryption.
+    /// Ephemeral ML-KEM-1024 public key exchange for encrypted Dandelion++ stem relay.
     PqKeyExchange {
         magic: [u8; 4],
         kem_ek: Vec<u8>,
     },
-    /// NIST Level 5 ML-KEM-1024 + XChaCha20-Poly1305 encrypted unicast Dandelion++ Stem relay.
+    /// ML-KEM-1024 + dual-AEAD encrypted unicast Dandelion++ stem relay.
     RelayStemTxPq {
         magic: [u8; 4],
         kem_ciphertext: Vec<u8>,
         aead_nonce: [u8; 24],
         encrypted_tx: Vec<u8>,
     },
-    /// Fallback unicast Dandelion++ Stem relay (used only if peer PQ handshake is still in-flight).
-    RelayStemTx {
-        magic: [u8; 4],
-        tx: Transaction,
-    },
-    /// Peer Exchange (PEX): request known dialable peer addresses so the network stays alive
-    /// forever even after all original seed nodes are permanently retired.
+    /// Peer Exchange (PEX): request known verified peer addresses.
     GetPeers {
         magic: [u8; 4],
     },
@@ -316,12 +375,20 @@ pub struct NetConfig {
 #[derive(Debug)]
 pub enum NetCommand {
     BroadcastBlock(Block),
+    /// Rebroadcast an unmined transaction on public Fluff gossipsub.
+    BroadcastTxFluff(Transaction),
     /// Submit a locally created transaction into Dandelion++ (starts in Stem).
     SubmitLocalTx(Transaction),
     /// Forward an already-validated incoming Stem transaction through Dandelion++ (90% Stem / 10% Fluff).
     ForwardValidatedStemTx {
         from_peer: PeerId,
         tx: Transaction,
+    },
+    /// Report application-level validation result for an incoming gossipsub message before forwarding.
+    ReportGossipValidation {
+        peer: PeerId,
+        message_id: GossipMessageId,
+        acceptance: GossipAcceptance,
     },
     /// Penalize a misbehaving peer; auto-bans & disconnects if score crosses threshold (100).
     PenalizePeer {
@@ -344,15 +411,16 @@ pub enum NetCommand {
 pub enum NetEvent {
     BlockReceived {
         peer: PeerId,
+        message_id: GossipMessageId,
         block: Block,
     },
-    /// Transaction arrived on public Fluff gossip channel.
+    /// Transaction arrived on public Fluff gossip channel (held pending validation result).
     TxReceived {
         peer: PeerId,
+        message_id: GossipMessageId,
         tx: Transaction,
     },
-    /// Transaction arrived privately via unicast Dandelion++ Stem; node MUST validate it
-    /// before deciding to forward via `NetCommand::ForwardValidatedStemTx`.
+    /// Transaction arrived via encrypted Dandelion++ Stem; node validates before forwarding.
     StemTxReceived {
         peer: PeerId,
         tx: Transaction,
@@ -372,6 +440,7 @@ pub enum NetEvent {
 
 #[derive(NetworkBehaviour)]
 struct SkervBehaviour {
+    limits: connection_limits::Behaviour,
     gossipsub: gossipsub::Behaviour,
     sync: request_response::cbor::Behaviour<SyncRequest, SyncResponse>,
     kademlia: kad::Behaviour<kad::store::MemoryStore>,
@@ -388,28 +457,31 @@ pub struct SkervNetwork {
     peer_guard: PeerGuard,
     peer_scorer: PeerScorer,
     peer_book: PeerBook,
+    /// Ephemeral unverified peer addresses learned from PEX / Kademlia (never written to peers.dat until verified).
+    new_addrs: VecDeque<Multiaddr>,
+    new_addrs_set: HashSet<String>,
+    /// Per-peer sliding-window request rate limiter: `(peer, req_kind) -> (window_start, count)`.
+    rate_limits: HashMap<(PeerId, u8), (Instant, u32)>,
     pq_identity: PqP2pIdentity,
     local_pq_ek: Vec<u8>,
     peer_pq_eks: HashMap<PeerId, Vec<u8>>,
     connected_peers: HashSet<PeerId>,
-    /// Strictly outbound peers — used exclusively for Dandelion++ stem relay selection
-    /// so inbound Sybil spy nodes can never capture stem traffic.
+    /// Outbound peers used for Dandelion++ stem relay selection.
     outbound_peers: HashSet<PeerId>,
-    /// Tracks active remote public IP per peer for IP-level anti-evasion banning.
+    /// Remote public IP per peer for IP-level banning.
     peer_ips: HashMap<PeerId, String>,
-    /// Maps ephemeral loopback SOCKS5 bridge ports back to their real target Multiaddr
-    /// (e.g. `.onion`) so `PeerGuard` and `peers.dat` record the authentic remote address.
+    /// Maps ephemeral loopback SOCKS5 bridge ports back to their real target Multiaddr.
     pending_socks5_bridges: HashMap<u16, Multiaddr>,
-    /// Non-blocking async SOCKS5 bridge completions so slow Tor circuits never stall the Swarm!
+    /// Async SOCKS5 bridge completions.
     bridge_tx: mpsc::Sender<(Multiaddr, Multiaddr)>,
     bridge_rx: mpsc::Receiver<(Multiaddr, Multiaddr)>,
 }
 
 impl SkervNetwork {
-    /// Build a dual-transport `libp2p` swarm (QUIC + TCP/Noise/Yamux) with PQ Stem encryption
-    /// and zero-leak strict TCP-only SOCKS5 isolation in `--tor` / `--proxy` modes.
+    /// Build a dual-transport `libp2p` swarm (QUIC + TCP/Noise/Yamux) with pre-handshake
+    /// connection limits, validate-before-forward gossipsub, and strict TCP-only SOCKS5 isolation.
     pub fn new(config: NetConfig) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let local_key = libp2p::identity::Keypair::generate_ed25519();
+        let local_key = load_or_create_node_key(&config.peers_dat_path);
         let local_peer_id = PeerId::from(local_key.public());
         let pq_identity = PqP2pIdentity::generate()?;
         let local_pq_ek = pq_identity.public_ek_bytes();
@@ -418,11 +490,10 @@ impl SkervNetwork {
         let block_topic = gossipsub::IdentTopic::new(format!("skerv/{magic_hex}/blocks/v1"));
         let tx_fluff_topic = gossipsub::IdentTopic::new(format!("skerv/{magic_hex}/tx-fluff/v1"));
 
-        // CRITICAL PRIVACY FIX: Use `Anonymous` gossipsub authenticity with content-based BLAKE3
-        // `message_id_fn` so Fluff broadcasts NEVER attach `PeerId` and NEVER collide on MessageId!
         let gossipsub_config = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(Duration::from_secs(1))
             .validation_mode(gossipsub::ValidationMode::Anonymous)
+            .validate_messages()
             .message_id_fn(|msg: &gossipsub::Message| {
                 let mut h = blake3::Hasher::new();
                 h.update(b"SKERV_GOSSIP_MSG_ID_V1");
@@ -444,20 +515,24 @@ impl SkervNetwork {
         gossipsub.subscribe(&tx_fluff_topic)?;
 
         let sync_proto = StreamProtocol::try_from_owned(format!("/skerv/{magic_hex}/sync/2.0.0"))?;
-        // Raise CBOR limits to 4 MiB request / 24 MiB response so full-block IBD & STARK stem relays never hit 10 MiB EOF!
         let sync_codec = request_response::cbor::codec::Codec::default()
             .set_request_size_maximum(4 * 1024 * 1024)
-            .set_response_size_maximum(24 * 1024 * 1024);
+            .set_response_size_maximum(6 * 1024 * 1024);
         let sync = request_response::Behaviour::with_codec(
             sync_codec,
             [(sync_proto, ProtocolSupport::Full)],
             request_response::Config::default().with_request_timeout(Duration::from_secs(30)),
         );
 
-        let kademlia = kad::Behaviour::new(
+        let use_proxy_only = config.tor_only || config.socks5_proxy.is_some();
+
+        let mut kademlia = kad::Behaviour::new(
             local_peer_id,
             kad::store::MemoryStore::new(local_peer_id),
         );
+        if !use_proxy_only {
+            kademlia.set_mode(Some(kad::Mode::Server));
+        }
 
         let identify = identify::Behaviour::new(identify::Config::new(
             format!("/skerv/{magic_hex}/2.0.0"),
@@ -466,7 +541,17 @@ impl SkervNetwork {
 
         let ping = ping::Behaviour::new(ping::Config::new());
 
+        let limits = connection_limits::Behaviour::new(
+            connection_limits::ConnectionLimits::default()
+                .with_max_pending_incoming(Some(16))
+                .with_max_pending_outgoing(Some(16))
+                .with_max_established_incoming(Some(MAX_INBOUND_PEERS as u32))
+                .with_max_established_outgoing(Some(MAX_OUTBOUND_PEERS as u32))
+                .with_max_established_per_peer(Some(2)),
+        );
+
         let behaviour = SkervBehaviour {
+            limits,
             gossipsub,
             sync,
             kademlia,
@@ -474,10 +559,7 @@ impl SkervNetwork {
             ping,
         };
 
-        let use_proxy_only = config.tor_only || config.socks5_proxy.is_some();
-
-        // CRITICAL PRIVACY FIX: In `--tor` or `--proxy` mode, disable QUIC and system DNS completely!
-        // Outbound sockets can ONLY leave through our RFC 1928 SOCKS5 bridge (zero clearnet IP/DNS leaks!).
+        // In --tor / --proxy mode, disable QUIC and system DNS completely.
         let mut swarm = if use_proxy_only {
             SwarmBuilder::with_existing_identity(local_key)
                 .with_tokio()
@@ -504,8 +586,6 @@ impl SkervNetwork {
                 .build()
         };
 
-        // In --tor / --proxy mode, bind ONLY to 127.0.0.1 TCP (for Tor HiddenServicePort) and
-        // NEVER expose any 0.0.0.0 or UDP QUIC clearnet socket!
         if use_proxy_only {
             let local_tcp: Multiaddr =
                 format!("/ip4/127.0.0.1/tcp/{}", config.listen_port).parse()?;
@@ -528,8 +608,14 @@ impl SkervNetwork {
             port = config.listen_port,
             tor_only = config.tor_only,
             proxy = ?config.socks5_proxy,
-            "Skerv P2P swarm initialized (Anonymous Gossipsub + ML-KEM-1024 PQ Stem active)"
+            tried_peers = peer_book.tried.len(),
+            "P2P swarm initialized"
         );
+        if config.bootstrap_peers.is_empty() && peer_book.is_empty() {
+            warn!(
+                "No seed peers or saved peers found; running isolated until another peer connects or --bootstrap <multiaddr> is passed"
+            );
+        }
 
         Ok(Self {
             swarm,
@@ -540,6 +626,9 @@ impl SkervNetwork {
             peer_guard,
             peer_scorer: PeerScorer::new(),
             peer_book,
+            new_addrs: VecDeque::new(),
+            new_addrs_set: HashSet::new(),
+            rate_limits: HashMap::new(),
             pq_identity,
             local_pq_ek,
             peer_pq_eks: HashMap::new(),
@@ -556,45 +645,76 @@ impl SkervNetwork {
         *self.swarm.local_peer_id()
     }
 
+    fn enqueue_unverified_addr(&mut self, addr: Multiaddr) {
+        if !is_valid_pex_addr(&addr, self.config.tor_only) {
+            return;
+        }
+        let s = addr.to_string();
+        if s.len() > 256 || self.peer_book.contains(&s) || self.new_addrs_set.contains(&s) {
+            return;
+        }
+        if self.new_addrs.len() >= MAX_UNVERIFIED_NEW_ADDRS {
+            if let Some(old) = self.new_addrs.pop_front() {
+                self.new_addrs_set.remove(&old.to_string());
+            }
+        }
+        self.new_addrs_set.insert(s);
+        self.new_addrs.push_back(addr);
+    }
+
+    fn check_rate_limit(&mut self, peer: PeerId, kind: u8, max_per_min: u32) -> bool {
+        let now = Instant::now();
+        if self.rate_limits.len() >= MAX_RATE_TRACKED_KEYS {
+            self.rate_limits
+                .retain(|_, (start, _)| now.duration_since(*start).as_secs() < RATE_WINDOW_SECS);
+            if self.rate_limits.len() >= MAX_RATE_TRACKED_KEYS {
+                self.rate_limits.clear();
+            }
+        }
+        let entry = self.rate_limits.entry((peer, kind)).or_insert((now, 0));
+        if now.duration_since(entry.0).as_secs() >= RATE_WINDOW_SECS {
+            *entry = (now, 1);
+            return true;
+        }
+        entry.1 = entry.1.saturating_add(1);
+        entry.1 <= max_per_min
+    }
+
     fn apply_penalty(&mut self, peer: PeerId, penalty: u32, reason: &str) {
         let ip = self.peer_ips.get(&peer).cloned();
         if self
             .peer_scorer
             .penalize_with_ip(peer, ip.as_deref(), penalty)
         {
-            warn!(peer = %peer, reason, "Peer exceeded misbehavior threshold; BANNED for 24h and disconnected");
+            warn!(peer = %peer, reason, "Peer exceeded misbehavior threshold; banned 24h and disconnected");
             let _ = self.swarm.disconnect_peer_id(peer);
         } else {
             warn!(peer = %peer, penalty, reason, "Penalized misbehaving peer");
         }
     }
 
-    /// Build a NIST Level 5 ML-KEM-1024 encrypted Stem relay request when peer PQ key is known.
-    /// Never silently downgrades if a peer advertised a malformed PQ key.
+    /// Send an ML-KEM-1024 + dual-AEAD encrypted Stem relay request (no unencrypted downgrade).
     fn send_stem_relay(&mut self, peer: PeerId, tx: Transaction) {
         let magic = self.config.network.magic();
-        if let Some(remote_ek) = self.peer_pq_eks.get(&peer) {
-            match PqP2pIdentity::seal_stem_tx(magic, remote_ek, &tx) {
-                Ok((kem_ciphertext, aead_nonce, encrypted_tx)) => {
-                    let req = SyncRequest::RelayStemTxPq {
-                        magic,
-                        kem_ciphertext,
-                        aead_nonce,
-                        encrypted_tx,
-                    };
-                    self.swarm.behaviour_mut().sync.send_request(&peer, req);
-                    return;
-                }
-                Err(e) => {
-                    warn!("PQ stem seal failed for {peer} ({e}); dropping instead of silent downgrade");
-                    return;
-                }
+        let Some(remote_ek) = self.peer_pq_eks.get(&peer) else {
+            debug!("No ML-KEM-1024 key for {peer}; broadcasting via fluff instead of unencrypted stem");
+            self.publish_payload(self.tx_fluff_topic.clone(), WirePayload::TxFluff(tx));
+            return;
+        };
+        match PqP2pIdentity::seal_stem_tx(magic, remote_ek, &tx) {
+            Ok((kem_ciphertext, aead_nonce, encrypted_tx)) => {
+                let req = SyncRequest::RelayStemTxPq {
+                    magic,
+                    kem_ciphertext,
+                    aead_nonce,
+                    encrypted_tx,
+                };
+                self.swarm.behaviour_mut().sync.send_request(&peer, req);
+            }
+            Err(e) => {
+                warn!("PQ stem seal failed for {peer} ({e}); dropping stem relay");
             }
         }
-        self.swarm
-            .behaviour_mut()
-            .sync
-            .send_request(&peer, SyncRequest::RelayStemTx { magic, tx });
     }
 
     /// Dial a peer address asynchronously, enforcing strict Tor/clearnet isolation and spawning
@@ -678,8 +798,8 @@ impl SkervNetwork {
                 }
                 _ = dht_tick.tick() => {
                     if !self.connected_peers.is_empty() {
-                        // NEVER trigger Kademlia auto-dial in Tor/Proxy mode (prevents clearnet IP/DNS leaks!)
                         if !use_proxy_only {
+                            let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
                             self.swarm
                                 .behaviour_mut()
                                 .kademlia
@@ -693,10 +813,15 @@ impl SkervNetwork {
                                 .send_request(&peer, SyncRequest::GetPeers { magic });
                         }
                     }
-                    // Self-heal outbound connectivity: retry bootstrap peers + PEX peer book whenever low on peers
-                    if self.outbound_peers.len() < 4 {
+                    if self.outbound_peers.len() < 8 {
                         let mut retry_addrs = self.config.bootstrap_peers.clone();
-                        retry_addrs.extend(self.peer_book.parsed_addrs().into_iter().take(8));
+                        retry_addrs.extend(self.peer_book.parsed_addrs().into_iter().take(6));
+                        for _ in 0..4 {
+                            if let Some(cand) = self.new_addrs.pop_front() {
+                                self.new_addrs_set.remove(&cand.to_string());
+                                retry_addrs.push(cand);
+                            }
+                        }
                         for addr in retry_addrs {
                             self.dial_addr(addr);
                         }
@@ -720,6 +845,9 @@ impl SkervNetwork {
                         NetCommand::BroadcastBlock(block) => {
                             self.publish_payload(self.block_topic.clone(), WirePayload::NewBlock(block));
                         }
+                        NetCommand::BroadcastTxFluff(tx) => {
+                            self.publish_payload(self.tx_fluff_topic.clone(), WirePayload::TxFluff(tx));
+                        }
                         NetCommand::SubmitLocalTx(tx) => {
                             let all_outbound = self.stem_peer_candidates(None);
                             match self.dandelion.route_tx_excluding(tx, true, &all_outbound, None) {
@@ -741,6 +869,12 @@ impl SkervNetwork {
                                     self.publish_payload(self.tx_fluff_topic.clone(), WirePayload::TxFluff(tx));
                                 }
                             }
+                        }
+                        NetCommand::ReportGossipValidation { peer, message_id, acceptance } => {
+                            self.swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .report_message_validation_result(&message_id, &peer, acceptance);
                         }
                         NetCommand::PenalizePeer { peer, penalty, reason } => {
                             self.apply_penalty(peer, penalty, &reason);
@@ -765,13 +899,12 @@ impl SkervNetwork {
         }
     }
 
-    /// Return strictly outbound peers (excluding `exclude`), preventing inbound Sybil spies
-    /// from hijacking Dandelion++ stem forwarding.
+    /// Return outbound peers that have completed `ML-KEM-1024` key exchange (excluding `exclude`).
     fn stem_peer_candidates(&self, exclude: Option<PeerId>) -> Vec<PeerId> {
         self.outbound_peers
             .iter()
             .copied()
-            .filter(|p| Some(*p) != exclude)
+            .filter(|p| Some(*p) != exclude && self.peer_pq_eks.contains_key(p))
             .collect()
     }
 
@@ -850,7 +983,7 @@ impl SkervNetwork {
                     }
                     self.outbound_peers.insert(peer_id);
                     if is_valid_pex_addr(&effective_addr, self.config.tor_only) {
-                        self.peer_book.add(&effective_addr);
+                        self.peer_book.record_tried(&effective_addr);
                         let _ = self.peer_book.save(&self.config.peers_dat_path);
                     }
                 } else if !self.peer_guard.register_inbound(peer_id, &effective_addr) {
@@ -897,6 +1030,14 @@ impl SkervNetwork {
                     request, channel, ..
                 } => {
                     if let SyncRequest::PqKeyExchange { magic, kem_ek } = request {
+                        if !self.check_rate_limit(peer, RATE_PQ_KEY_EXCHANGE, 4) {
+                            self.apply_penalty(peer, 15, "PqKeyExchange rate limit exceeded");
+                            let _ = self.swarm.behaviour_mut().sync.send_response(
+                                channel,
+                                SyncResponse::Error("rate limit exceeded".into()),
+                            );
+                            return;
+                        }
                         if magic != self.config.network.magic() {
                             self.apply_penalty(peer, 25, "network magic mismatch in PqKeyExchange");
                             let _ = self.swarm.behaviour_mut().sync.send_response(
@@ -905,7 +1046,6 @@ impl SkervNetwork {
                             );
                             return;
                         }
-                        // Cryptographically validate ML-KEM-1024 encapsulation key (not just byte length!)
                         let valid_ek = kem_ek.len() == P2P_MLKEM1024_EK_LEN
                             && <&[u8] as TryInto<ml_kem::Key<EncapsulationKey<MlKem1024>>>>::try_into(
                                 kem_ek.as_slice(),
@@ -931,6 +1071,14 @@ impl SkervNetwork {
                         return;
                     }
                     if let SyncRequest::GetPeers { magic } = request {
+                        if !self.check_rate_limit(peer, RATE_GET_PEERS, 6) {
+                            self.apply_penalty(peer, 15, "GetPeers rate limit exceeded");
+                            let _ = self.swarm.behaviour_mut().sync.send_response(
+                                channel,
+                                SyncResponse::Error("rate limit exceeded".into()),
+                            );
+                            return;
+                        }
                         let resp = if magic != self.config.network.magic() {
                             self.apply_penalty(peer, 25, "network magic mismatch in GetPeers");
                             SyncResponse::Error("network magic mismatch".into())
@@ -955,6 +1103,14 @@ impl SkervNetwork {
                         encrypted_tx,
                     } = request
                     {
+                        if !self.check_rate_limit(peer, RATE_STEM_RELAY, 60) {
+                            self.apply_penalty(peer, 15, "RelayStemTxPq rate limit exceeded");
+                            let _ = self.swarm.behaviour_mut().sync.send_response(
+                                channel,
+                                SyncResponse::Error("rate limit exceeded".into()),
+                            );
+                            return;
+                        }
                         if magic != self.config.network.magic() {
                             self.apply_penalty(peer, 25, "magic mismatch in RelayStemTxPq");
                             let _ = self.swarm.behaviour_mut().sync.send_response(
@@ -988,21 +1144,17 @@ impl SkervNetwork {
                         }
                         return;
                     }
-                    if let SyncRequest::RelayStemTx { magic, tx } = request {
-                        if magic != self.config.network.magic() {
-                            self.apply_penalty(peer, 25, "magic mismatch in RelayStemTx");
-                            let _ = self.swarm.behaviour_mut().sync.send_response(
-                                channel,
-                                SyncResponse::Error("network magic mismatch".into()),
-                            );
-                            return;
-                        }
-                        let _ = self
-                            .swarm
-                            .behaviour_mut()
-                            .sync
-                            .send_response(channel, SyncResponse::StemAck);
-                        let _ = event_tx.try_send(NetEvent::StemTxReceived { peer, tx });
+                    let (rate_kind, rate_limit) = match &request {
+                        SyncRequest::GetHeaders { .. } => (RATE_GET_HEADERS, 30),
+                        SyncRequest::GetBlocks { .. } => (RATE_GET_BLOCKS, 12),
+                        _ => (RATE_GET_HEADERS, 30),
+                    };
+                    if !self.check_rate_limit(peer, rate_kind, rate_limit) {
+                        self.apply_penalty(peer, 15, "sync request rate limit exceeded");
+                        let _ = self.swarm.behaviour_mut().sync.send_response(
+                            channel,
+                            SyncResponse::Error("rate limit exceeded".into()),
+                        );
                         return;
                     }
                     let _ = event_tx.try_send(NetEvent::SyncRequestReceived {
@@ -1023,30 +1175,28 @@ impl SkervNetwork {
                             .is_some();
                         if valid_ek {
                             self.peer_pq_eks.insert(peer, kem_ek);
-                            debug!(peer = %peer, "Established ML-KEM-1024 P2P stem channel");
+                            debug!(peer = %peer, "Established ML-KEM-1024 stem channel");
                         } else {
                             self.apply_penalty(peer, 25, "invalid PqKeyAck ML-KEM-1024 ek");
                         }
                     }
                     SyncResponse::Peers(addrs) => {
-                        let mut learned = Vec::new();
+                        // Queue unverified PEX addresses in RAM only; promote to peers.dat after connection succeeds.
+                        let mut queued = 0usize;
                         for s in addrs.into_iter().take(32) {
                             if let Ok(addr) = s.parse::<Multiaddr>() {
-                                if is_valid_pex_addr(&addr, self.config.tor_only)
-                                    && !self.peer_book.addresses.contains(&s)
-                                {
-                                    self.peer_book.add(&addr);
-                                    learned.push(addr);
+                                let before = self.new_addrs.len();
+                                self.enqueue_unverified_addr(addr);
+                                if self.new_addrs.len() > before {
+                                    queued += 1;
                                 }
                             }
                         }
-                        if !learned.is_empty() {
-                            let _ = self.peer_book.save(&self.config.peers_dat_path);
-                            debug!(peer = %peer, learned = learned.len(), "Learned peers via PEX");
-                            // Actively expand outbound mesh when below target peer count
-                            if self.outbound_peers.len() < 8 {
-                                for addr in learned.into_iter().take(4) {
-                                    self.dial_addr(addr);
+                        if queued > 0 && self.outbound_peers.len() < 8 {
+                            for _ in 0..4 {
+                                if let Some(cand) = self.new_addrs.pop_front() {
+                                    self.new_addrs_set.remove(&cand.to_string());
+                                    self.dial_addr(cand);
                                 }
                             }
                         }
@@ -1059,12 +1209,26 @@ impl SkervNetwork {
                     }
                 },
             },
+            SwarmEvent::Behaviour(SkervBehaviourEvent::Kademlia(
+                kad::Event::RoutingUpdated { addresses, .. },
+            )) => {
+                if !self.config.tor_only && self.config.socks5_proxy.is_none() {
+                    for addr in addresses.iter() {
+                        self.enqueue_unverified_addr(addr.clone());
+                    }
+                    if self.outbound_peers.len() < 8 {
+                        if let Some(cand) = self.new_addrs.pop_front() {
+                            self.new_addrs_set.remove(&cand.to_string());
+                            self.dial_addr(cand);
+                        }
+                    }
+                }
+            }
             SwarmEvent::Behaviour(SkervBehaviourEvent::Identify(identify::Event::Received {
                 peer_id,
                 info,
                 ..
             })) => {
-                // NEVER add identified addresses to Kademlia in Tor/Proxy mode (prevents clearnet/DNS leak!)
                 if !self.config.tor_only && self.config.socks5_proxy.is_none() {
                     for addr in info.listen_addrs {
                         if is_valid_pex_addr(&addr, false) {
@@ -1078,13 +1242,21 @@ impl SkervNetwork {
             }
             SwarmEvent::Behaviour(SkervBehaviourEvent::Gossipsub(gossipsub::Event::Message {
                 propagation_source,
+                message_id,
                 message,
-                ..
             })) => {
                 let cfg = bincode::config::standard().with_limit::<MAX_WIRE_MESSAGE_SIZE>();
                 match bincode::serde::decode_from_slice::<NetworkWireMsg, _>(&message.data, cfg) {
                     Ok((wire, _)) => {
                         if wire.magic != self.config.network.magic() {
+                            self.swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .report_message_validation_result(
+                                    &message_id,
+                                    &propagation_source,
+                                    GossipAcceptance::Reject,
+                                );
                             self.apply_penalty(
                                 propagation_source,
                                 25,
@@ -1092,23 +1264,43 @@ impl SkervNetwork {
                             );
                             return;
                         }
-                        match wire.payload {
+                        let send_res = match wire.payload {
                             WirePayload::NewBlock(block) => {
-                                let _ = event_tx.try_send(NetEvent::BlockReceived {
+                                event_tx.try_send(NetEvent::BlockReceived {
                                     peer: propagation_source,
+                                    message_id: message_id.clone(),
                                     block,
-                                });
+                                })
                             }
                             WirePayload::TxFluff(tx) => {
                                 self.dandelion.mark_fluffed(&tx.txid());
-                                let _ = event_tx.try_send(NetEvent::TxReceived {
+                                event_tx.try_send(NetEvent::TxReceived {
                                     peer: propagation_source,
+                                    message_id: message_id.clone(),
                                     tx,
-                                });
+                                })
                             }
+                        };
+                        if send_res.is_err() {
+                            self.swarm
+                                .behaviour_mut()
+                                .gossipsub
+                                .report_message_validation_result(
+                                    &message_id,
+                                    &propagation_source,
+                                    GossipAcceptance::Ignore,
+                                );
                         }
                     }
                     Err(_) => {
+                        self.swarm
+                            .behaviour_mut()
+                            .gossipsub
+                            .report_message_validation_result(
+                                &message_id,
+                                &propagation_source,
+                                GossipAcceptance::Reject,
+                            );
                         self.apply_penalty(
                             propagation_source,
                             25,

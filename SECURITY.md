@@ -1,24 +1,29 @@
-# Security & Privacy Model
+# Security Model
 
-Skerv (`SKRV`) is designed as an immutable, post-quantum, privacy-preserving Proof-of-Work protocol.
+This software is provided as-is, without warranty of any kind (see `MIT` / `Apache-2.0` license terms).
 
-## Cryptographic Guarantees
+## Cryptographic Bounds & Trade-Offs
 
-- **Post-Quantum Stealth Addressing**: FIPS 203 ML-KEM-1024 + dual-hash combiner (`BLAKE3-256` + `SHA3-512`) + constant-size Cascaded Dual-AEAD (`AES-256-GCM-SIV` + `XChaCha20-Poly1305`) encrypted notes. Public addresses never appear on-chain.
-- **Full-Soundness Zero-Knowledge Proofs**: Every fixed 2-in / 2-out transaction is verified inside Miden VM 1.0 (`SKERV_TX_PROGRAM_V3`) with 48-round CSPRNG trace blinding, branchless input verification, and mandatory BLAKE3-256 FRI commitments (no elliptic curves, no trusted setup):
-  - Depth-40 Merkle membership (`mtree_verify`, 1.1 trillion note capacity)
-  - Hash-based ownership (`spend_secret -> spend_root -> owner_pk`)
-  - Input and output maturity enforcement (`unlock_height <= anchor_height`, output unlock `>= anchor_height + 26`)
-  - Faerie-Gold-proof deterministic unlinkable nullifier derivation
-  - Unsigned range checks (`<= 20,999,999.86350000 SKRV`), exact 64-bit value conservation, and ciphertext non-malleability binding
-- **Network Anonymity**:
-  - Use `--tor` (or `--proxy 127.0.0.1:9050`) to isolate all P2P traffic over TCP + Noise + Yamux via RFC 1928 SOCKS5 with `/onion3/` support, zero QUIC/clearnet DNS leaks, and `127.0.0.1`-only listening.
-  - PQ-encrypted unicast Dandelion++ (`ML-KEM-1024` + Dual-AEAD) forwards transactions exclusively to outbound peers before Anonymous Gossipsub Fluff broadcast.
-  - Local RPC is strictly bound to `127.0.0.1` (or `--rpc-unix` mode `0600`) with mandatory constant-time 256-bit `.rpc_cookie` Bearer authentication and Anti-DNS-Rebinding checks.
-- **Wallet Security**:
-  - `wallet.dat` is encrypted with Argon2id (`128 MiB`, 4 iterations) + Cascaded Dual-AEAD (`0600` permissions on Unix) and keys are zeroized in memory on drop.
-  - Encrypted incremental scan cache (`<wallet>.cache`, `0600`, zero `spend_secret`) auto-recovers on reorgs, while Depth-40 Merkle paths are built 100% locally and nullifier RPC checks are decoy-padded and shuffled.
+- **Stealth outputs**: FIPS 203 `ML-KEM-1024` + `BLAKE3-256` / `SHA3-512` key derivation + `AES-256-GCM-SIV` inside `XChaCha20-Poly1305` (144-byte constant note payload). Both AEAD layers derive keys from the same KEM shared secret (algorithm diversity, not independent secret material).
+- **Transaction proofs**: `miden-vm 1.0.0-rc.2` with `HashFunction::Blake3_256` and zero precompiles.
+  - Soundness: verified at **96-bit conjectured security** (imposed by `miden-vm 1.0.0-rc.2` parameters).
+  - Privacy: `miden-vm 1.0.0-rc.2` does not implement formal zero-knowledge FRI; the circuit applies 48 rounds of CSPRNG trace blinding plus 2 random depth-40 Merkle verifications as a practical obfuscation defense.
+- **No forward secrecy for wallet keys**: As in Bitcoin and Monero, compromising a wallet's 24-word seed phrase reveals its transaction history, and exporting a view-only key permanently grants read access to incoming outputs for that wallet.
 
-## Reproducible Zero-Leak Builds
+## Network & Node Protections
 
-Always build release binaries using `./scripts/build-clean.sh` or the included GitHub Actions workflow (`.github/workflows/release.yml`), which strips symbols, enables `panic = "abort"`, remaps all local filesystem paths, and verifies zero path/username leaks with `strings`.
+- **Tor / SOCKS5 isolation**: Running `skrvd --tor --proxy 127.0.0.1:9050` disables QUIC, system DNS, and Kademlia, binds strictly to `127.0.0.1`, and routes all outbound dials over SOCKS5. Note: on multi-user hosts, the local loopback SOCKS5 bridge socket is briefly exposed on `127.0.0.1` during connection setup.
+- **P2P DoS defenses**: Pre-handshake connection limits, per-subnet caps (IPv4 `/16`, IPv6 `/48`), validate-before-forward gossipsub, off-lock STARK/RandomX pre-verification, mandatory ASERT and PoW checks during header sync, per-peer request rate limits, 24-hour IP/PeerId banning, and tried-only `peers.dat` persistence.
+- **Dandelion++**: Outbound-only stem forwarding encrypted with ephemeral `ML-KEM-1024` + dual-AEAD (no unencrypted stem downgrade), falling back to Anonymous Gossipsub fluff if no PQ-capable outbound peer is available.
+- **RPC isolation**: Bound to `127.0.0.1` or a mode-`0600` Unix socket (`--rpc-unix`), protected by a random 256-bit `.rpc_cookie` Bearer token (constant-time check) and strict `Host`/`Origin` header checks. Anyone holding `.rpc_cookie` has full local RPC access (including `/dial`).
+
+## Wallet Storage & Scanning
+
+- `wallet.dat` encrypts the 24-word seed phrase with Argon2id (128 MiB RAM, 4 iterations, 32-byte salt) + `AES-256-GCM-SIV` + `XChaCha20-Poly1305` (atomic write, mode `0600` on Unix). The public receiving address is stored unencrypted in `wallet.dat` so `skrv-cli address` works without unlocking.
+- `<wallet>.cache` stores synced note metadata encrypted with a key derived from both the wallet's Argon2id master key and view key (atomic write, mode `0600`). It never stores `spend_secret`.
+- Secret prompts (`password`, `mnemonic`, `view_key`) read interactively without terminal echo by default.
+- Depth-40 Merkle paths are constructed locally. Nullifier queries to remote RPCs are padded with random decoys and shuffled, though querying an untrusted remote node still reveals a bounded anonymity set of queried nullifiers.
+
+## Clean CI Builds
+
+Release binaries are built in GitHub Actions (`.github/workflows/release.yml`) or locally via `./scripts/build-clean.sh` with symbol stripping, path prefix remapping (`--remap-path-prefix`), and SHA-256 checksums. CI toolchain versions can vary over time; these builds strip local host paths rather than providing bit-for-bit Guix reproducibility.

@@ -6,6 +6,8 @@
 *.cache
 *.tmp
 peers.dat
+node.key
+miner.address
 wallet.dat
 .rpc_cookie
 skerv-data/

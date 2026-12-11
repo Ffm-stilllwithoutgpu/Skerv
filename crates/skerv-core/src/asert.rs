@@ -35,7 +35,7 @@ pub fn median_time_past(recent_timestamps: &[i64]) -> i64 {
     window[window.len() / 2]
 }
 
-/// Validate block timestamp against MTP-11 and the +900s future cap.
+/// Validate block timestamp against MTP-11 and the +7200s (2-hour) future cap.
 pub fn validate_timestamp(
     timestamp: i64,
     recent_timestamps: &[i64],
@@ -199,10 +199,10 @@ mod tests {
 
         // Timestamp <= MTP rejected
         assert!(validate_timestamp(115, &history, 200).is_err());
-        // Timestamp > MTP and <= network + 900 accepted (even if < prev_timestamp 135!)
+        // Timestamp > MTP and <= network + MAX_FUTURE_BLOCK_TIME_SECS accepted (even if < prev_timestamp 135)
         assert!(validate_timestamp(116, &history, 200).is_ok());
-        // Timestamp > network + 900 rejected
-        assert!(validate_timestamp(1101, &history, 200).is_err());
+        // Timestamp > network + MAX_FUTURE_BLOCK_TIME_SECS rejected
+        assert!(validate_timestamp(200 + MAX_FUTURE_BLOCK_TIME_SECS + 1, &history, 200).is_err());
     }
 
     #[test]

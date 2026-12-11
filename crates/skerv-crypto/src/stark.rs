@@ -1,26 +1,20 @@
-//! Full-Soundness Zero-Knowledge STARK Transaction Proof Engine powered by
-//! Polygon Miden VM 1.0 (Plonky3 STARK backend with mandatory BLAKE3-256 FRI commitments).
+//! Transaction STARK proof engine using `miden-vm 1.0.0-rc.2` (BLAKE3-256 FRI,
+//! 96-bit conjectured soundness, zero precompiles).
 //!
-//! Enforces ALL 9 consensus, privacy, & non-malleability invariants **100% INSIDE THE STARK VM**:
-//! 1. **Depth-40 Merkle Membership (`mtree_verify`)**: Every real input note commitment is
-//!    proven to exist in `anchor_root` (capacity 1.1T notes) without revealing its leaf index,
-//!    commitment, or authentication path.
-//! 2. **Post-Quantum Hash-Based Ownership**: Proves knowledge of `spend_secret` such that
-//!    `owner_pk = hdword(hdword(DOM_SPEND_ROOT, spend_secret), one_time_salt)`.
-//! 3. **In-Circuit Note Commitment Opening**: Recomputes each input's exact commitment from
-//!    hidden `(amount, unlock_height, owner_pk, randomness)`.
-//! 4. **In-Circuit Input Maturity Enforcement**: Strictly asserts `in.unlock_height <= anchor_height`.
-//! 5. **In-Circuit Output Maturity Enforcement**: Strictly asserts
-//!    `out.unlock_height >= anchor_height + TRANSFER_MATURITY` (10 blocks) on both outputs!
-//! 6. **In-Circuit Deterministic Nullifier Binding & Uniqueness**: Derives canonical real/dummy
-//!    nullifiers AND asserts `nullifier_0 != nullifier_1` inside the circuit!
-//! 7. **In-Circuit 51-bit Range Proof + Strict 64-bit Value Conservation**: Asserts every amount
-//!    and fee is `<= EXACT_MAX_SUPPLY` and `in0 + in1 == out0 + out1 + fee` with `overflow == 0`.
-//! 8. **In-Circuit Output Commitment Uniqueness**: Computes `out_commit_0` and `out_commit_1`
-//!    and asserts `out_commit_0 != out_commit_1`.
-//! 9. **In-Circuit Ciphertext Non-Malleability Binding**: Folds `outputs_payload_hash` (BLAKE3
-//!    over all ML-KEM-1024 ciphertexts, view tags, nonces, and encrypted notes) directly into
-//!    `public_inputs_hash`, AND verifies `HashFunction::Blake3_256` with zero precompiles!
+//! In-circuit checks enforced by `SKERV_TX_PROGRAM`:
+//! 1. Depth-40 Merkle membership (`mtree_verify`) against `anchor_root`.
+//! 2. Hash-based spend ownership (`spend_secret -> spend_root -> owner_pk`).
+//! 3. Input note commitment opening from private `(amount, unlock_height, owner_pk, randomness)`.
+//! 4. Input maturity (`in.unlock_height <= anchor_height`).
+//! 5. Output maturity (`out.unlock_height >= anchor_height + 26`).
+//! 6. Deterministic nullifier derivation bound to `aocl_leaf_index` + `nullifier_0 != nullifier_1`.
+//! 7. Unsigned range checks (`<= EXACT_MAX_SUPPLY`) + 64-bit value conservation (`in0 + in1 == out0 + out1 + fee`).
+//! 8. Output commitment derivation + `out_commit_0 != out_commit_1`.
+//! 9. Payload commitment binding (`outputs_payload_hash` folded into `StackOutputs`).
+//!
+//! Note on privacy: `miden-vm 1.0.0-rc.2` does not provide formal FRI zero-knowledge;
+//! `blind_trace` adds 48 rounds of CSPRNG trace blinding plus 2 random depth-40 Merkle
+//! verifications as a practical obfuscation layer.
 
 use crate::zk_primitives::{
     bytes_to_canonical_word, hash_to_word, split_u64, word_from_u64s, zk_note_commitment,
@@ -42,15 +36,15 @@ use skerv_core::{
 };
 use std::sync::OnceLock;
 use thiserror::Error;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Canonical Miden Assembly transaction verification program (`SKERV_TX_PROGRAM_V3`):
-/// - Full-width 48-round CSPRNG trace blinding (> 31 FRI+OOD queries) across all 16 stack
-///   columns, memory, bitwise/And8, Eidos hasher, plus 2 random depth-40 Merkle verifications
-///   (80 random Merkle index rows) to defeat algebraic witness extraction!
-/// - 100% branchless `verify_input` via `cdropw` (zero `log_trace_heights` / dummy-input leakage!).
+/// Canonical Miden Assembly transaction verification program (`SKERV_TX_PROGRAM`):
+/// - 48-round CSPRNG trace blinding across stack, memory, bitwise, Eidos hasher, plus
+///   2 random depth-40 Merkle verifications.
+/// - Branchless `verify_input` via `cdropw`.
 /// - Exact `EXACT_MAX_SUPPLY` bounds (`MAX_SUPPLY_LO = 1496774576`, `MAX_SUPPLY_HI = 488944`).
-/// - Faerie-Gold-proof nullifiers binding `aocl_leaf_index` in-circuit.
-/// - Unbypassable output maturity (`anchor_height + 26 <= out.unlock_height`).
+/// - Nullifiers bound to `aocl_leaf_index`.
+/// - Output maturity check (`anchor_height + 26 <= out.unlock_height`).
 const SKERV_TX_MASM: &str = r#"
 use miden::core::math::u64
 use miden::core::sys
@@ -93,7 +87,7 @@ proc assert_valid_amount
     assert
 end
 
-# Reads output witness from Advice Tape, enforces unbypassable output maturity
+# Reads output witness from Advice Tape, enforces output maturity
 # (anchor_height + MIN_OUTPUT_UNLOCK_OFFSET(26) <= unlock_height) and range bounds,
 # and leaves [out_commit(4), amt_lo, amt_hi] on stack.
 proc build_output
@@ -289,14 +283,14 @@ begin
 end
 "#;
 
-/// Lazily compiled, immutable canonical `SKERV_TX_PROGRAM_V2`.
+/// Lazily compiled canonical `SKERV_TX_PROGRAM`.
 pub fn skerv_tx_program() -> &'static Program {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     PROGRAM.get_or_init(|| {
         let mut asm = Assembler::default();
         asm.link_package(CoreLibrary::default().package(), Linkage::Static)
             .expect("failed to link Miden CoreLibrary");
-        asm.assemble_program("skerv_tx_v2", SKERV_TX_MASM)
+        asm.assemble_program("skerv_tx", SKERV_TX_MASM)
             .expect("failed to assemble SKERV_TX_MASM")
             .unwrap_program()
     })
@@ -328,19 +322,21 @@ pub enum StarkError {
     SerializationError,
 }
 
-/// Private zero-knowledge witness for a single input or output note.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Private witness for a single input or output note (zeroized on drop).
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct NoteWitness {
+    #[zeroize(skip)]
     pub is_dummy: bool,
     pub amount: u64,
     pub unlock_height: u64,
     pub randomness: [u8; 32],
+    #[zeroize(skip)]
     pub owner_pk: Hash,
-    /// Master canonical spend secret (proven in-circuit for real inputs; never revealed).
+    /// Master canonical spend secret (proven in-circuit for real inputs).
     pub spend_secret: [u8; 32],
     /// Stealth one-time salt used to derive `owner_pk` from `spend_root`.
     pub one_time_salt: [u8; 32],
-    /// Secret leaf index in the Depth-40 AOCL Merkle tree (for real inputs).
+    /// Leaf index in the Depth-40 commitment tree (for real inputs).
     pub aocl_leaf_index: u64,
 }
 
@@ -373,7 +369,7 @@ pub struct TxPublicInputs {
 }
 
 impl TxPublicInputs {
-    /// Compute the canonical 4-Felt `StackOutputs` expected from `SKERV_TX_PROGRAM_V2`.
+    /// Compute the canonical 4-Felt `StackOutputs` expected from `SKERV_TX_PROGRAM`.
     pub fn expected_stack_outputs(&self) -> Result<StackOutputs, StarkError> {
         let anchor_w = hash_to_word(&self.anchor_root).ok_or(StarkError::NonCanonicalPublicInputs)?;
         let n0 = hash_to_word(&self.nullifier_commitments[0])
@@ -393,8 +389,8 @@ impl TxPublicInputs {
     }
 }
 
-/// Complete private witness for a 2-in / 2-out transaction.
-#[derive(Clone, Debug)]
+/// Complete private witness for a 2-in / 2-out transaction (zeroized on drop).
+#[derive(Clone, Debug, Zeroize, ZeroizeOnDrop)]
 pub struct TxWitness {
     pub inputs: [NoteWitness; TX_INPUT_COUNT],
     pub outputs: [NoteWitness; TX_OUTPUT_COUNT],
@@ -488,15 +484,15 @@ pub struct StarkProver;
 pub struct StarkVerifier;
 
 impl StarkProver {
-    /// Execute `SKERV_TX_PROGRAM_V3` inside Miden VM with CSPRNG trace blinding, secret `witness`,
+    /// Execute `SKERV_TX_PROGRAM` inside Miden VM with trace blinding, secret `witness`,
     /// and `merkle_store` to generate a post-quantum BLAKE3-256 FRI ZK-STARK proof.
     pub fn prove(
         public_inputs: &TxPublicInputs,
         witness: &TxWitness,
         mut merkle_store: MerkleStore,
     ) -> Result<StarkProof, StarkError> {
-        // Fast pre-flight checks for descriptive errors (all constraints are ALSO enforced
-        // mathematically inside SKERV_TX_PROGRAM_V3 by Miden VM itself!)
+        // Fast pre-flight checks for descriptive errors (all constraints are also
+        // enforced inside SKERV_TX_PROGRAM by Miden VM).
         for inp in &witness.inputs {
             if inp.is_dummy && inp.amount != 0 {
                 return Err(StarkError::RangeCheckFailed {
@@ -625,8 +621,14 @@ impl StarkProver {
         }
 
         let advice = AdviceInputs::default()
-            .with_stack(tape.into())
+            .with_stack(tape.clone().into())
             .with_merkle_store(merkle_store);
+        for felt in &mut tape {
+            // SAFETY: `felt` is a valid mutable reference to an initialized `Felt`.
+            unsafe {
+                std::ptr::write_volatile(felt, Felt::new_unchecked(0));
+            }
+        }
         let mut host = DefaultHost::default();
         let program = skerv_tx_program();
 
@@ -656,8 +658,7 @@ impl StarkProver {
 }
 
 impl StarkVerifier {
-    /// Cryptographically verify a Miden VM BLAKE3-256 FRI ZK-STARK proof against
-    /// `SKERV_TX_PROGRAM_V2` and `public_inputs` (~1-3 ms on CPU).
+    /// Verify a Miden VM BLAKE3-256 FRI STARK proof against `SKERV_TX_PROGRAM` and `public_inputs`.
     pub fn verify(
         public_inputs: &TxPublicInputs,
         proof: &StarkProof,
@@ -715,7 +716,7 @@ mod tests {
     use skerv_core::{Transaction, FEE_FLOOR};
 
     #[test]
-    fn test_full_in_circuit_miden_stark_v2_soundness_and_attacks() {
+    fn test_stark_tx_proof_and_tamper_rejection() {
         let alice = StealthWalletKeys::from_master_seed(b"alice-full-stark-seed-material-32");
         let bob = StealthWalletKeys::from_master_seed(b"bob-full-stark-seed-material-32!!");
         let alice_addr = alice.public_address();
@@ -803,21 +804,11 @@ mod tests {
             fee: FEE_FLOOR,
         };
 
-        // VALID PROOF MUST SUCCEED AND VERIFY!
-        let t_prove = std::time::Instant::now();
         let proof = StarkProver::prove(&pub_inputs, &valid_witness, store.clone())
-            .expect("valid full-soundness Miden STARK v2 proof");
-        let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
-
-        let t_ver = std::time::Instant::now();
+            .expect("valid STARK proof");
         StarkVerifier::verify(&pub_inputs, &proof).expect("valid STARK proof must verify");
-        let verify_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
-
         let proof_bytes = proof.to_bytes().unwrap();
-        println!("=== SKERV REAL ZK-STARK V2 BENCHMARKS ===");
-        println!("Miden STARK Prove:    {prove_ms:.2} ms");
-        println!("Miden STARK Verify:   {verify_ms:.2} ms");
-        println!("Miden STARK Size:     {} bytes", proof_bytes.len());
+        assert!(!proof_bytes.is_empty());
 
         // ATTACK 1: Tamper with fee -> REJECTED!
         let mut bad_fee_pub = pub_inputs.clone();

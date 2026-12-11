@@ -1,18 +1,4 @@
-//! `skrvd` — Skerv (SKRV) hardened post-quantum full node daemon.
-//!
-//! Security & Consensus Guarantees:
-//! - Full consensus validation (upstream C++ RandomX PoW with 2-epoch LRU cache, integer
-//!   Absolute ASERT, MTP-11, uniform dynamic fee, 100-slot FIFO fee buffer, Depth-40 AOCL
-//!   Mutator Set with 16-block anchor window, cryptographic coinbase commitment verification,
-//!   CVE-2012-2459-proof Merkle root, strict constant-shape 2-in/2-out ML-KEM-1024 tx
-//!   verification, and full-soundness Miden VM BLAKE3-256 FRI ZK-STARK).
-//! - Headers-First Initial Block Download (IBD) with header PoW/target pre-validation and
-//!   Bitcoin-Core-style peer misbehavior banning.
-//! - Heaviest-Cumulative-Work fork choice with atomic `redb` chain reorganizations, epoch-safe
-//!   RandomX seed resolution across forks, and rolling Anti-51% max-reorg-depth finality guard.
-//! - Hardened RPC: mandatory 256-bit Cookie/Bearer Auth (`0600` `.rpc_cookie`, constant-time
-//!   comparison), strict Anti-DNS-Rebinding `Host`/`Origin` enforcement, optional Unix Domain
-//!   Socket (`--rpc-unix`, mode `0600`), and strict RPC query bounds.
+//! `skrvd` — Skerv (SKRV) full node daemon.
 
 use axum::{
     extract::{DefaultBodyLimit, Query, Request, State},
@@ -25,20 +11,22 @@ use axum::{
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 use skerv_core::{
-    block_subsidy, compute_next_target, compute_next_uniform_fee, genesis_block, target_to_work,
-    validate_timestamp, AsertAnchor, Block, BlockHeader, CoinbaseTx, FeeRingBuffer, Hash, Network,
-    NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH, DEFAULT_P2P_PORT,
-    DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA,
-    MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE,
-    MIN_OUTPUT_UNLOCK_OFFSET, MIN_TARGET, MTP_WINDOW, PROTOCOL_VERSION, PRUNED_RETAIN_BLOCKS,
-    RPC_VERSION, TESTNET_P2P_PORT, TESTNET_RPC_PORT,
+    block_subsidy, compute_next_target, compute_next_uniform_fee, default_data_dir, genesis_block,
+    target_to_work, validate_timestamp, AsertAnchor, Block, BlockHeader, CoinbaseTx, FeeRingBuffer,
+    Hash, Network, NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH,
+    DEFAULT_P2P_PORT, DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAINNET_SEED_NODES,
+    MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA, MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE,
+    MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE, MIN_OUTPUT_UNLOCK_OFFSET, MIN_TARGET,
+    MTP_WINDOW, PROTOCOL_VERSION, PRUNED_RETAIN_BLOCKS, RPC_VERSION, TESTNET_P2P_PORT,
+    TESTNET_RPC_PORT, TESTNET_SEED_NODES,
 };
 use skerv_crypto::{
     hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
     StealthAddress, TxPublicInputs, MLKEM1024_CT_LEN, NOTE_CIPHERTEXT_FIXED_LEN,
 };
 use skerv_net::{
-    Multiaddr, NetCommand, NetConfig, NetEvent, PeerId, SkervNetwork, SyncRequest, SyncResponse,
+    GossipAcceptance, GossipMessageId, Multiaddr, NetCommand, NetConfig, NetEvent, PeerId,
+    SkervNetwork, SyncRequest, SyncResponse,
 };
 use skerv_pow::{derive_seed_height, derive_seed_key, PowMode, RandomXEngine};
 use skerv_storage::{ArchivedStealthRecord, ChainStore, StateSnapshot};
@@ -46,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
@@ -76,50 +64,49 @@ enum CliMode {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "skrvd", about = "Skerv (SKRV) hardened post-quantum full node daemon")]
+#[command(name = "skrvd", version, about = "Skerv (SKRV) full node daemon")]
 struct Args {
     /// Network to join (mainnet or testnet).
     #[arg(long, value_enum, default_value = "mainnet")]
     network: CliNetwork,
 
-    /// Node storage/operating mode (archival by default so local wallets can scan immediately).
+    /// Node storage mode (archival by default so local wallets can scan).
     #[arg(long, value_enum, default_value = "archival")]
     mode: CliMode,
 
-    /// Data directory for chain database, .rpc_cookie, and peers.dat.
-    #[arg(long, default_value = "./skerv-data")]
-    data_dir: PathBuf,
+    /// Data directory for chain.redb, node.key, .rpc_cookie, and peers.dat (default: ~/.skerv or %APPDATA%\skerv).
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
 
     /// P2P listen port (default: 19471 mainnet, 29471 testnet).
     #[arg(long)]
     p2p_port: Option<u16>,
 
-    /// Local-only RPC port on 127.0.0.1 (default: 19472 mainnet, 29472 testnet).
-    /// Disabled automatically when `--rpc-unix` is specified.
+    /// Local RPC port on 127.0.0.1 (default: 19472 mainnet, 29472 testnet; ignored with --rpc-unix).
     #[arg(long)]
     rpc_port: Option<u16>,
 
-    /// Optional Unix Domain Socket path for RPC (mode 0600, zero TCP/localhost exposure on Unix).
+    /// Unix socket path for local RPC (mode 0600, disables TCP RPC).
     #[arg(long)]
     rpc_unix: Option<PathBuf>,
 
-    /// Optional static RPC bearer token (if omitted, generates a fresh 256-bit `<data-dir>/.rpc_cookie`).
+    /// Static RPC bearer token (if omitted, creates a random 256-bit .rpc_cookie file).
     #[arg(long, env = "SKERV_RPC_TOKEN")]
     rpc_token: Option<String>,
 
-    /// Enable strict Tor/I2P isolation mode (127.0.0.1 TCP+Noise+Yamux only, refuses clearnet).
+    /// Tor/I2P isolation mode (127.0.0.1 TCP only, refuses clearnet peers).
     #[arg(long, default_value_t = false)]
     tor: bool,
 
-    /// Optional SOCKS5 proxy address (e.g. 127.0.0.1:9050 for Tor).
+    /// SOCKS5 proxy address (e.g. 127.0.0.1:9050 for Tor).
     #[arg(long)]
     proxy: Option<String>,
 
-    /// Maximum automatic reorg depth (rolling finality guard against deep 51% attacks).
+    /// Maximum automatic reorganization depth (defaults to full retained snapshot window).
     #[arg(long, default_value_t = DEFAULT_MAX_REORG_DEPTH)]
     max_reorg_depth: u64,
 
-    /// Manual bootstrap peer multiaddrs (repeatable).
+    /// Bootstrap peer multiaddr (repeatable).
     #[arg(long)]
     bootstrap: Vec<String>,
 }
@@ -141,7 +128,7 @@ enum ApplyOutcome {
 struct ChainState {
     network: Network,
     store: ChainStore,
-    pow: RandomXEngine,
+    pow: Arc<RandomXEngine>,
     tip_header: BlockHeader,
     tip_block_size: usize,
     mutator_set: MutatorSet,
@@ -163,7 +150,7 @@ impl ChainState {
         std::fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("chain.redb");
         let store = ChainStore::open(&db_path, mode)?;
-        let pow = RandomXEngine::new(PowMode::Light);
+        let pow = Arc::new(RandomXEngine::new(PowMode::Light));
 
         // Clamp max_reorg_depth strictly to [1, PRUNED_RETAIN_BLOCKS] so reorg never crosses pruned nullifiers!
         let effective_max_reorg = if max_reorg_depth == 0 {
@@ -401,18 +388,8 @@ impl ChainState {
         self.rebuild_mempool_index();
     }
 
-    /// Strict constant-shape transaction validation (anti-bloat, ML-KEM-1024 ciphertext shape,
-    /// zero-saturation nullifier check, non-malleable payload binding, and full in-circuit
-    /// Miden VM BLAKE3-256 FRI ZK-STARK verification).
-    fn validate_tx_against<F>(
-        mutator_set: &MutatorSet,
-        tx: &Transaction,
-        expected_fee: Option<u64>,
-        is_spent: F,
-    ) -> Result<(), String>
-    where
-        F: Fn(&Hash) -> bool,
-    {
+    /// Stateless cryptographic transaction validation (safe to run off-lock on `spawn_blocking`).
+    fn preverify_tx_crypto(tx: &Transaction) -> Result<(), String> {
         if tx.version != 1 {
             return Err(format!("unsupported tx version {}", tx.version));
         }
@@ -422,19 +399,9 @@ impl ChainState {
                 tx.fee, FEE_FLOOR
             ));
         }
-        if let Some(req_fee) = expected_fee {
-            let max_fee = req_fee.saturating_mul(2);
-            if tx.fee < req_fee || tx.fee > max_fee {
-                return Err(format!(
-                    "fee out of consensus band: tx pays {}, block requires [{req_fee}, {max_fee}]",
-                    tx.fee
-                ));
-            }
-        }
         if tx.stark_proof.is_empty() || tx.stark_proof.len() > MAX_STARK_PROOF_SIZE {
             return Err("invalid or oversized STARK proof".into());
         }
-
         if tx.outputs[0].commitment == tx.outputs[1].commitment {
             return Err("duplicate output commitments in transaction".into());
         }
@@ -452,21 +419,10 @@ impl ChainState {
                 ));
             }
         }
-
         if tx.inputs[0].removal_record.nullifier_commitment
             == tx.inputs[1].removal_record.nullifier_commitment
         {
             return Err("in-transaction duplicate input nullifier".into());
-        }
-        for inp in &tx.inputs {
-            mutator_set
-                .verify_removal_with_anchor(
-                    tx.anchor_height,
-                    &tx.anchor_root,
-                    &inp.removal_record,
-                    &is_spent,
-                )
-                .map_err(|e| format!("mutator set check failed: {e}"))?;
         }
 
         let proof = StarkProof::from_bytes(&tx.stark_proof)
@@ -488,24 +444,63 @@ impl ChainState {
         Ok(())
     }
 
-    /// Validate and insert `tx` into the mempool.
+    /// Full transaction validation (shape, fee band, anchor window, nullifiers, and STARK proof).
+    fn validate_tx_against<F>(
+        mutator_set: &MutatorSet,
+        tx: &Transaction,
+        expected_fee: Option<u64>,
+        is_spent: F,
+    ) -> Result<(), String>
+    where
+        F: Fn(&Hash) -> bool,
+    {
+        if let Some(req_fee) = expected_fee {
+            let max_fee = req_fee.saturating_mul(2);
+            if tx.fee < req_fee || tx.fee > max_fee {
+                return Err(format!(
+                    "fee out of consensus band: tx pays {}, block requires [{req_fee}, {max_fee}]",
+                    tx.fee
+                ));
+            }
+        }
+        for inp in &tx.inputs {
+            mutator_set
+                .verify_removal_with_anchor(
+                    tx.anchor_height,
+                    &tx.anchor_root,
+                    &inp.removal_record,
+                    &is_spent,
+                )
+                .map_err(|e| format!("mutator set check failed: {e}"))?;
+        }
+        Self::preverify_tx_crypto(tx)
+    }
+
+    /// Stateful mempool insertion for a transaction that already passed `preverify_tx_crypto`.
     /// Returns `Ok((txid, true))` if newly admitted, `Ok((txid, false))` if already known.
-    /// Returns `Err((reason, should_penalize))` separating cryptographic/consensus invalidity
-    /// from benign state races (already-spent nullifier, mempool conflict, expired anchor, full pool).
-    fn add_to_mempool(&mut self, tx: Transaction) -> Result<(Hash, bool), (String, bool)> {
+    /// Returns `Err((reason, should_penalize))`.
+    fn add_to_mempool_preverified(&mut self, tx: Transaction) -> Result<(Hash, bool), (String, bool)> {
         let txid = tx.txid();
         if self.mempool.contains_key(&txid) {
             return Ok((txid, false));
         }
 
-        // Validate incoming tx BEFORE touching existing mempool entries!
-        if let Err(e) = Self::validate_tx_against(&self.mutator_set, &tx, None, |nf| {
-            self.mempool_nullifiers.contains(nf) || self.store.is_nullifier_spent(nf).unwrap_or(true)
-        }) {
-            let is_benign = e.contains("double-spend")
-                || e.contains("outside the anchor window")
-                || e.contains("anchor root");
-            return Err((e, !is_benign));
+        for inp in &tx.inputs {
+            if let Err(e) = self.mutator_set.verify_removal_with_anchor(
+                tx.anchor_height,
+                &tx.anchor_root,
+                &inp.removal_record,
+                |nf| {
+                    self.mempool_nullifiers.contains(nf)
+                        || self.store.is_nullifier_spent(nf).unwrap_or(true)
+                },
+            ) {
+                let msg = format!("mutator set check failed: {e}");
+                let is_benign = msg.contains("double-spend")
+                    || msg.contains("outside the anchor window")
+                    || msg.contains("anchor root");
+                return Err((msg, !is_benign));
+            }
         }
 
         let tx_bytes = tx.serialized_size();
@@ -534,6 +529,17 @@ impl ChainState {
         self.mempool_bytes = self.mempool_bytes.saturating_add(tx_bytes);
         self.mempool.insert(txid, tx);
         Ok((txid, true))
+    }
+
+    fn eligible_mempool_txs(&self, limit: usize) -> Vec<Transaction> {
+        let req_fee = self.next_uniform_fee();
+        let max_fee = req_fee.saturating_mul(2);
+        self.mempool
+            .values()
+            .filter(|tx| tx.fee >= req_fee && tx.fee <= max_fee)
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     fn build_block_template(&self, miner_address: &str) -> Result<(Block, Hash), String> {
@@ -1166,17 +1172,28 @@ impl ChainState {
         }
         self.prune_mempool();
         for tx in orphaned_txs {
-            let _ = self.add_to_mempool(tx);
+            let _ = self.add_to_mempool_preverified(tx);
         }
 
-        warn!(
-            ancestor_height = common_ancestor_header.height,
-            reorg_depth,
-            old_height = old_tip_height,
-            new_height,
-            new_tip = %new_tip_hash,
-            "Atomic chain reorganization (Reorg) committed"
-        );
+        if reorg_depth > 20 {
+            warn!(
+                ancestor_height = common_ancestor_header.height,
+                reorg_depth,
+                old_height = old_tip_height,
+                new_height,
+                new_tip = %new_tip_hash,
+                "Deep chain reorganization committed"
+            );
+        } else {
+            warn!(
+                ancestor_height = common_ancestor_header.height,
+                reorg_depth,
+                old_height = old_tip_height,
+                new_height,
+                new_tip = %new_tip_hash,
+                "Chain reorganization committed"
+            );
+        }
 
         Ok(ApplyOutcome::Reorged {
             old_height: old_tip_height,
@@ -1189,6 +1206,7 @@ impl ChainState {
 struct AppState {
     peer_id: PeerId,
     chain: RwLock<ChainState>,
+    connected_peers: RwLock<Vec<PeerId>>,
     net_tx: mpsc::Sender<NetCommand>,
     rpc_token: String,
     allowed_hosts: Vec<String>,
@@ -1362,10 +1380,17 @@ async fn rpc_submit_tx(
     State(app): State<Arc<AppState>>,
     Json(tx): Json<Transaction>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Run heavy STARK verification off-lock so spam never stalls RPC or P2P.
+    let tx_verify = tx.clone();
+    tokio::task::spawn_blocking(move || ChainState::preverify_tx_crypto(&tx_verify))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("verify task failed: {e}")))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
     let (txid, is_new) = {
         let mut chain = app.write_chain();
         chain
-            .add_to_mempool(tx.clone())
+            .add_to_mempool_preverified(tx.clone())
             .map_err(|(e, _)| (StatusCode::BAD_REQUEST, e))?
     };
     if is_new {
@@ -1523,6 +1548,19 @@ async fn penalize_peer(app: &Arc<AppState>, peer: PeerId, penalty: u32, reason: 
     });
 }
 
+fn report_gossip(
+    app: &Arc<AppState>,
+    peer: PeerId,
+    message_id: GossipMessageId,
+    acceptance: GossipAcceptance,
+) {
+    let _ = app.net_tx.try_send(NetCommand::ReportGossipValidation {
+        peer,
+        message_id,
+        acceptance,
+    });
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1552,23 +1590,28 @@ async fn main() -> anyhow::Result<()> {
         Network::Testnet => TESTNET_RPC_PORT,
     });
 
-    let chain = ChainState::open(network, mode, &args.data_dir, args.max_reorg_depth)?;
-    let (rpc_token, cookie_path) = init_rpc_cookie(&args.data_dir, args.rpc_token)?;
+    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let chain = ChainState::open(network, mode, &data_dir, args.max_reorg_depth)?;
+    let (rpc_token, cookie_path) = init_rpc_cookie(&data_dir, args.rpc_token)?;
     info!(
         network = ?network,
         mode = ?mode,
         height = chain.tip_header.height,
-        max_reorg_depth = args.max_reorg_depth,
+        max_reorg_depth = chain.max_reorg_depth,
         tip = %chain.tip_header.hash(),
         cookie = %cookie_path.display(),
-        "Skerv hardened node state loaded (RPC cookie auth active, mode 0600)"
+        "Node state loaded"
     );
 
-    let bootstrap_peers = args
-        .bootstrap
+    let default_seeds = match network {
+        Network::Mainnet => MAINNET_SEED_NODES,
+        Network::Testnet => TESTNET_SEED_NODES,
+    };
+    let mut bootstrap_peers: Vec<Multiaddr> = default_seeds
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect();
+    bootstrap_peers.extend(args.bootstrap.iter().filter_map(|s| s.parse().ok()));
 
     let net_cfg = NetConfig {
         network,
@@ -1576,7 +1619,7 @@ async fn main() -> anyhow::Result<()> {
         tor_only: args.tor,
         socks5_proxy: args.proxy,
         bootstrap_peers,
-        peers_dat_path: args.data_dir.join("peers.dat"),
+        peers_dat_path: data_dir.join("peers.dat"),
     };
 
     let (net_tx, net_rx) = mpsc::channel::<NetCommand>(512);
@@ -1598,10 +1641,60 @@ async fn main() -> anyhow::Result<()> {
     let app_state = Arc::new(AppState {
         peer_id: local_peer_id,
         chain: RwLock::new(chain),
+        connected_peers: RwLock::new(Vec::new()),
         net_tx,
         rpc_token,
         allowed_hosts,
         unix_socket_mode,
+    });
+
+    // Periodic sync watchdog (every 20s) + mempool rebroadcast (every 60s)
+    // so IBD never stalls on an unresponsive peer and unmined txs survive transient publish errors.
+    let watchdog_state = Arc::clone(&app_state);
+    tokio::spawn(async move {
+        let mut sync_tick = tokio::time::interval(Duration::from_secs(20));
+        let mut rebroadcast_tick = tokio::time::interval(Duration::from_secs(60));
+        sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        rebroadcast_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut peer_cursor: usize = 0;
+        loop {
+            tokio::select! {
+                _ = sync_tick.tick() => {
+                    let target_peer = {
+                        let peers = watchdog_state
+                            .connected_peers
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if peers.is_empty() {
+                            None
+                        } else {
+                            let idx = peer_cursor % peers.len();
+                            peer_cursor = peer_cursor.wrapping_add(1);
+                            Some(peers[idx])
+                        }
+                    };
+                    if let Some(peer) = target_peer {
+                        request_headers_from(&watchdog_state, peer).await;
+                    }
+                }
+                _ = rebroadcast_tick.tick() => {
+                    let has_peers = !watchdog_state
+                        .connected_peers
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_empty();
+                    if has_peers {
+                        let txs = {
+                            let chain = watchdog_state.read_chain();
+                            chain.eligible_mempool_txs(8)
+                        };
+                        for tx in txs {
+                            let _ = watchdog_state.net_tx.try_send(NetCommand::BroadcastTxFluff(tx));
+                        }
+                    }
+                }
+            }
+        }
     });
 
     let p2p_state = Arc::clone(&app_state);
@@ -1609,46 +1702,167 @@ async fn main() -> anyhow::Result<()> {
         while let Some(evt) = evt_rx.recv().await {
             match evt {
                 NetEvent::PeerConnected(peer) => {
-                    info!("Peer connected: {peer} — initiating Headers-First IBD sync");
+                    {
+                        let mut peers = p2p_state
+                            .connected_peers
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !peers.contains(&peer) {
+                            peers.push(peer);
+                        }
+                    }
+                    info!("Peer connected: {peer} — requesting headers");
                     request_headers_from(&p2p_state, peer).await;
                 }
                 NetEvent::PeerDisconnected(peer) => {
+                    {
+                        let mut peers = p2p_state
+                            .connected_peers
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        peers.retain(|p| *p != peer);
+                    }
                     info!("Peer disconnected: {peer}");
                 }
-                NetEvent::BlockReceived { peer, block } => {
+                NetEvent::BlockReceived {
+                    peer,
+                    message_id,
+                    block,
+                } => {
+                    // Pre-check PoW & tx STARKs off-lock so invalid P2P blocks never stall RPC.
+                    let precheck = {
+                        let chain = p2p_state.read_chain();
+                        let bh = block.header.hash();
+                        if chain.store.get_block(&bh).ok().flatten().is_some() {
+                            Err(None) // Already known -> Ignore
+                        } else if block.header.prev_hash != chain.tip_header.hash()
+                            && chain.store.get_block(&block.header.prev_hash).ok().flatten().is_none()
+                        {
+                            Err(Some(true)) // Missing parent -> NeedSync
+                        } else {
+                            let seed_key = chain
+                                .seed_key_for_parent(&block.header.prev_hash, block.header.height);
+                            Ok((Arc::clone(&chain.pow), seed_key))
+                        }
+                    };
+                    match precheck {
+                        Err(None) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
+                            continue;
+                        }
+                        Err(Some(true)) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
+                            info!("Missing parent for P2P block from {peer}; requesting headers");
+                            request_headers_from(&p2p_state, peer).await;
+                            continue;
+                        }
+                        Err(Some(false)) => unreachable!(),
+                        Ok((pow, seed_key)) => {
+                            let blk_hdr = block.header.clone();
+                            let blk_txs = block.transactions.clone();
+                            let crypto_ok = tokio::task::spawn_blocking(move || {
+                                if !pow.verify_header(&blk_hdr, seed_key) {
+                                    return Err("RandomX PoW hash does not meet target".to_string());
+                                }
+                                for tx in &blk_txs {
+                                    ChainState::preverify_tx_crypto(tx)?;
+                                }
+                                Ok(())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("block verify task failed: {e}")));
+
+                            if let Err(e) = crypto_ok {
+                                report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Reject);
+                                warn!("Rejected P2P block from {peer}: {e}");
+                                penalize_peer(&p2p_state, peer, 50, format!("invalid block: {e}"))
+                                    .await;
+                                continue;
+                            }
+                        }
+                    }
+
                     let res = {
                         let mut chain = p2p_state.write_chain();
                         chain.ingest_block(block)
                     };
                     match res {
                         Ok(ApplyOutcome::NeedSync) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
                             info!("Missing parent for P2P block from {peer}; requesting headers");
                             request_headers_from(&p2p_state, peer).await;
                         }
-                        Ok(_) => {}
+                        Ok(ApplyOutcome::AlreadyKnown(_)) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
+                        }
+                        Ok(_) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Accept);
+                        }
                         Err(e) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Reject);
                             warn!("Rejected P2P block from {peer}: {e}");
                             penalize_peer(&p2p_state, peer, 50, format!("invalid block: {e}")).await;
                         }
                     }
                 }
-                NetEvent::TxReceived { peer, tx } => {
+                NetEvent::TxReceived {
+                    peer,
+                    message_id,
+                    tx,
+                } => {
+                    let tx_verify = tx.clone();
+                    let crypto_res =
+                        tokio::task::spawn_blocking(move || ChainState::preverify_tx_crypto(&tx_verify))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("tx verify task failed: {e}")));
+                    if let Err(e) = crypto_res {
+                        report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Reject);
+                        warn!("Rejected invalid P2P fluff tx from {peer}: {e}");
+                        penalize_peer(&p2p_state, peer, 25, format!("invalid fluff tx: {e}")).await;
+                        continue;
+                    }
                     let res = {
                         let mut chain = p2p_state.write_chain();
-                        chain.add_to_mempool(tx)
+                        chain.add_to_mempool_preverified(tx)
                     };
-                    if let Err((e, should_penalize)) = res {
-                        if should_penalize {
-                            warn!("Rejected invalid P2P fluff tx from {peer}: {e}");
-                            penalize_peer(&p2p_state, peer, 25, format!("invalid fluff tx: {e}"))
+                    match res {
+                        Ok((_, true)) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Accept);
+                        }
+                        Ok((_, false)) => {
+                            report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
+                        }
+                        Err((e, should_penalize)) => {
+                            if should_penalize {
+                                report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Reject);
+                                warn!("Rejected invalid P2P fluff tx from {peer}: {e}");
+                                penalize_peer(
+                                    &p2p_state,
+                                    peer,
+                                    25,
+                                    format!("invalid fluff tx: {e}"),
+                                )
                                 .await;
+                            } else {
+                                report_gossip(&p2p_state, peer, message_id, GossipAcceptance::Ignore);
+                            }
                         }
                     }
                 }
                 NetEvent::StemTxReceived { peer, tx } => {
+                    let tx_verify = tx.clone();
+                    let crypto_res =
+                        tokio::task::spawn_blocking(move || ChainState::preverify_tx_crypto(&tx_verify))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("stem tx verify task failed: {e}")));
+                    if let Err(e) = crypto_res {
+                        warn!("Dropped invalid Dandelion++ stem tx from {peer}: {e}");
+                        penalize_peer(&p2p_state, peer, 25, format!("invalid stem tx: {e}")).await;
+                        continue;
+                    }
                     let res = {
                         let mut chain = p2p_state.write_chain();
-                        chain.add_to_mempool(tx.clone())
+                        chain.add_to_mempool_preverified(tx.clone())
                     };
                     match res {
                         Ok((_, true)) => {
@@ -1660,7 +1874,7 @@ async fn main() -> anyhow::Result<()> {
                         Ok((_, false)) => {}
                         Err((e, should_penalize)) => {
                             if should_penalize {
-                                warn!("Dropped invalid Dandelion++ Stem tx from {peer}: {e}");
+                                warn!("Dropped invalid Dandelion++ stem tx from {peer}: {e}");
                                 penalize_peer(
                                     &p2p_state,
                                     peer,
@@ -1729,8 +1943,7 @@ async fn main() -> anyhow::Result<()> {
                                     SyncResponse::Blocks(blocks)
                                 }
                             }
-                            SyncRequest::RelayStemTx { .. }
-                            | SyncRequest::RelayStemTxPq { .. } => SyncResponse::StemAck,
+                            SyncRequest::RelayStemTxPq { .. } => SyncResponse::StemAck,
                             SyncRequest::PqKeyExchange { .. } => SyncResponse::StemAck,
                             SyncRequest::GetPeers { .. } => SyncResponse::Peers(vec![]),
                         }
@@ -1754,53 +1967,76 @@ async fn main() -> anyhow::Result<()> {
                             let chain = p2p_state.read_chain();
                             let max_target = chain.network.max_target();
                             let mut needed = Vec::new();
-                            let mut prev_h: Option<(Hash, u64)> = None;
                             let mut err_msg: Option<String> = None;
-                            // Track incoming branch headers by height for cross-epoch fork seed lookup!
+                            // Track incoming branch headers by height for cross-epoch fork seed lookup.
                             let mut batch_by_height: HashMap<u64, Hash> = HashMap::new();
 
-                            // First header MUST connect to a locally known parent with exact height + 1
-                            // (prevents disconnected header DoS & future-height PoW bypass!)
-                            let batch_base_parent = if let Some(first) = headers.first() {
+                            // First header MUST connect to a locally known parent with exact height + 1.
+                            let (batch_base_parent, mut prev_state) = if let Some(first) =
+                                headers.first()
+                            {
                                 match chain.store.get_header(&first.prev_hash).ok().flatten() {
                                     Some(parent_hdr)
                                         if parent_hdr.height.checked_add(1) == Some(first.height) =>
                                     {
-                                        Some(first.prev_hash)
+                                        (
+                                            Some(first.prev_hash),
+                                            Some((
+                                                first.prev_hash,
+                                                parent_hdr.height,
+                                                parent_hdr.timestamp,
+                                            )),
+                                        )
                                     }
                                     _ => {
-                                        err_msg = Some("disconnected or height-mismatched sync header batch".into());
-                                        None
+                                        err_msg = Some(
+                                            "disconnected or height-mismatched sync header batch"
+                                                .into(),
+                                        );
+                                        (None, None)
                                     }
                                 }
                             } else {
-                                None
+                                (None, None)
                             };
 
                             if err_msg.is_none() {
                                 for hdr in &headers {
-                                    if hdr.target < MIN_TARGET || hdr.target > max_target {
-                                        err_msg =
-                                            Some("header target out of consensus bounds".into());
+                                    let Some((expected_prev, prev_height, prev_timestamp)) =
+                                        prev_state
+                                    else {
+                                        err_msg = Some("missing parent state for header".into());
+                                        needed.clear();
+                                        break;
+                                    };
+                                    if hdr.prev_hash != expected_prev
+                                        || prev_height.checked_add(1) != Some(hdr.height)
+                                    {
+                                        err_msg = Some("discontinuous sync headers".into());
                                         needed.clear();
                                         break;
                                     }
-                                    if let Some((expected_prev, prev_height)) = prev_h {
-                                        // Checked add prevents remote u64::MAX + 1 SIGABRT crash!
-                                        if hdr.prev_hash != expected_prev
-                                            || prev_height.checked_add(1) != Some(hdr.height)
-                                        {
-                                            err_msg = Some("discontinuous sync headers".into());
-                                            needed.clear();
-                                            break;
-                                        }
+                                    let expected_target = compute_next_target(
+                                        &chain.asert_anchor,
+                                        prev_height,
+                                        prev_timestamp,
+                                        max_target,
+                                    );
+                                    if hdr.target < MIN_TARGET
+                                        || hdr.target > max_target
+                                        || hdr.target != expected_target
+                                    {
+                                        err_msg = Some(format!(
+                                            "sync header at height {} failed ASERT target check",
+                                            hdr.height
+                                        ));
+                                        needed.clear();
+                                        break;
                                     }
                                     let hash = hdr.hash();
                                     batch_by_height.insert(hdr.height, hash);
-                                    prev_h = Some((hash, hdr.height));
+                                    prev_state = Some((hash, hdr.height, hdr.timestamp));
 
-                                    // Skip RandomX PoW re-check if header was already validated,
-                                    // and skip downloading if canonical or full block is already stored!
                                     let is_canonical = chain
                                         .store
                                         .get_hash_by_height(hdr.height)
@@ -1813,50 +2049,55 @@ async fn main() -> anyhow::Result<()> {
                                         chain.store.get_block(&hash).ok().flatten().is_some();
 
                                     if !has_header {
-                                        // Cross-epoch fork-safe RandomX seed lookup: check incoming batch first,
-                                        // then walk stored ancestors starting from `batch_base_parent` (always in DB!),
-                                        // then fall back to canonical height index.
                                         let seed_h = derive_seed_height(hdr.height);
-                                        let seed_blk_hash = batch_by_height.get(&seed_h).copied().or_else(|| {
-                                            let mut cur = batch_base_parent?;
-                                            for _ in 0..256 {
-                                                let Ok(Some(anc)) = chain.store.get_header(&cur) else {
-                                                    break;
-                                                };
-                                                if anc.height == seed_h {
-                                                    return Some(cur);
-                                                }
-                                                if anc.height < seed_h || anc.height == 0 {
-                                                    break;
-                                                }
-                                                if chain
-                                                    .store
-                                                    .get_hash_by_height(anc.height)
-                                                    .ok()
-                                                    .flatten()
-                                                    == Some(cur)
-                                                {
-                                                    return chain
+                                        let seed_blk_hash =
+                                            batch_by_height.get(&seed_h).copied().or_else(|| {
+                                                let mut cur = batch_base_parent?;
+                                                for _ in 0..256 {
+                                                    let Ok(Some(anc)) = chain.store.get_header(&cur)
+                                                    else {
+                                                        break;
+                                                    };
+                                                    if anc.height == seed_h {
+                                                        return Some(cur);
+                                                    }
+                                                    if anc.height < seed_h || anc.height == 0 {
+                                                        break;
+                                                    }
+                                                    if chain
                                                         .store
-                                                        .get_hash_by_height(seed_h)
+                                                        .get_hash_by_height(anc.height)
                                                         .ok()
-                                                        .flatten();
+                                                        .flatten()
+                                                        == Some(cur)
+                                                    {
+                                                        return chain
+                                                            .store
+                                                            .get_hash_by_height(seed_h)
+                                                            .ok()
+                                                            .flatten();
+                                                    }
+                                                    cur = anc.prev_hash;
                                                 }
-                                                cur = anc.prev_hash;
-                                            }
-                                            chain.store.get_hash_by_height(seed_h).ok().flatten()
-                                        });
+                                                chain.store.get_hash_by_height(seed_h).ok().flatten()
+                                            });
 
-                                        if let Some(sb_hash) = seed_blk_hash {
-                                            let seed_key = derive_seed_key(chain.network, &sb_hash);
-                                            if !chain.pow.verify_header(hdr, seed_key) {
-                                                err_msg = Some(format!(
-                                                    "sync header at height {} failed RandomX PoW",
-                                                    hdr.height
-                                                ));
-                                                needed.clear();
-                                                break;
-                                            }
+                                        let Some(sb_hash) = seed_blk_hash else {
+                                            err_msg = Some(format!(
+                                                "missing RandomX epoch seed block at height {seed_h} for header {}",
+                                                hdr.height
+                                            ));
+                                            needed.clear();
+                                            break;
+                                        };
+                                        let seed_key = derive_seed_key(chain.network, &sb_hash);
+                                        if !chain.pow.verify_header(hdr, seed_key) {
+                                            err_msg = Some(format!(
+                                                "sync header at height {} failed RandomX PoW",
+                                                hdr.height
+                                            ));
+                                            needed.clear();
+                                            break;
                                         }
                                     }
 

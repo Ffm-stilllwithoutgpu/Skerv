@@ -167,31 +167,30 @@ pub enum NodeMode {
 pub struct StealthOutputData {
     /// In-circuit Eidos commitment added to the Depth-40 AOCL Merkle tree.
     pub commitment: Hash,
-    /// 1-byte View Tag derived via Dual-Hash (BLAKE3 + SHA3-512) over the ML-KEM-1024 shared secret.
+    /// 1-byte view tag derived from BLAKE3 + SHA3-512 over the ML-KEM-1024 shared secret.
     pub view_tag: u8,
-    /// NIST Level 5 ML-KEM-1024 ciphertext (1,568 bytes).
+    /// ML-KEM-1024 ciphertext (1,568 bytes).
     pub kem_ciphertext: Vec<u8>,
     /// 24-byte outer XChaCha20-Poly1305 nonce (also folds into inner AES-256-GCM-SIV nonce).
     pub aead_nonce: [u8; 24],
-    /// Constant-size 144-byte Cascaded Dual-AEAD note ciphertext (`AES-256-GCM-SIV` + `XChaCha20-Poly1305`).
+    /// Constant-size 144-byte AEAD note ciphertext (AES-256-GCM-SIV inside XChaCha20-Poly1305).
     pub encrypted_note: Vec<u8>,
 }
 
-/// Deterministic anti-double-spend nullifier proven in-circuit inside `SKERV_TX_PROGRAM_V1`.
+/// Deterministic nullifier proven inside the transaction STARK program.
 ///
-/// Zero Bloom-filter saturation: stored in an indexed `redb` B-tree with 0% false positives
-/// for eternal operation across billions of transactions.
+/// Stored in an indexed `redb` B-tree with zero false positives.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovalRecordData {
-    /// Deterministic 256-bit nullifier derived in-circuit from `(commitment, spend_secret)`
-    /// (or indistinguishable dummy nullifier for zero-value padding inputs).
+    /// Deterministic 256-bit nullifier derived in-circuit from `(commitment, leaf_index, spend_secret)`
+    /// (or a random-looking dummy nullifier for zero-value padding inputs).
     pub nullifier_commitment: Hash,
 }
 
 /// Input entry inside a fixed 2-in / 2-out transaction.
 ///
-/// PRIVACY INVARIANT: Real inputs and zero-value dummy inputs are 100% indistinguishable
-/// on-chain — both carry a single 32-byte canonical nullifier commitment proven in-circuit.
+/// Real inputs and zero-value dummy inputs share the same on-chain wire layout
+/// (a single 32-byte canonical nullifier commitment).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxInputData {
     pub removal_record: RemovalRecordData,
@@ -241,8 +240,7 @@ impl Transaction {
     }
 
     /// Canonical digest over all output stealth payloads (`view_tag`, `kem_ciphertext`,
-    /// `aead_nonce`, `encrypted_note`). Bound directly inside the ZK-STARK public inputs so no
-    /// relay peer or miner can mutate ciphertexts or burn recipient funds (100% unmalleable).
+    /// `aead_nonce`, `encrypted_note`). Bound in STARK public inputs to prevent relay or miner tampering.
     pub fn outputs_payload_hash(&self) -> Hash {
         Self::compute_outputs_payload_hash(&self.outputs)
     }
@@ -280,12 +278,10 @@ impl Transaction {
 
 /// Coinbase transaction paying block subsidy + mature FIFO fee share to the miner.
 ///
-/// CONSENSUS & PRIVACY INVARIANT:
-/// `reward` and `height + COINBASE_MATURITY` are public consensus constants, while `owner_pk`
-/// is a fresh unlinkable one-time stealth key derived from an ML-KEM-1024 shared secret.
-/// Revealing `(owner_pk, randomness)` allows every node to cryptographically verify that
-/// `output.commitment == zk_note_commitment(reward, height + COINBASE_MATURITY, owner_pk, randomness)`
-/// (eliminating hidden coinbase inflation) while preserving 100% miner stealth anonymity.
+/// `reward` and `height + COINBASE_MATURITY` are public consensus values, while `owner_pk`
+/// is a fresh one-time stealth key derived from an ML-KEM-1024 shared secret.
+/// Exposing `(owner_pk, randomness)` lets every node verify that
+/// `output.commitment == zk_note_commitment(reward, height + COINBASE_MATURITY, owner_pk, randomness)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoinbaseTx {
     /// Block height (prevents duplicate coinbase commitments).

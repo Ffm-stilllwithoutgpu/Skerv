@@ -1,19 +1,32 @@
-//! Persistent bounded `peers.dat` peer book so the network remains alive indefinitely
-//! even after initial bootstrap seed nodes are retired, without unbounded disk growth.
+//! Persistent bounded `peers.dat` store of verified (tried) peer addresses.
+//!
+//! Only peers with which an outbound connection handshake succeeded are stored here.
+//! Entries carry a `last_seen` Unix timestamp and expire automatically after 30 days.
 
 use libp2p::Multiaddr;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Maximum persisted peers in `peers.dat` (prevents unbounded growth over decades).
+/// Maximum persisted tried peers in `peers.dat`.
 pub const MAX_PEER_BOOK_ENTRIES: usize = 2_048;
 const MAX_PEER_BOOK_BYTES: usize = 1_048_576;
+/// Expire tried peer addresses not seen in 30 days.
+pub const PEER_EXPIRY_SECS: u64 = 30 * 24 * 3600;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PeerBook {
-    pub addresses: BTreeSet<String>,
+    /// Verified multiaddr -> last successful connection Unix timestamp (seconds).
+    pub tried: BTreeMap<String, u64>,
 }
 
 impl PeerBook {
@@ -25,13 +38,33 @@ impl PeerBook {
             return Self::default();
         }
         let cfg = bincode::config::standard().with_limit::<MAX_PEER_BOOK_BYTES>();
-        bincode::serde::decode_from_slice(&bytes, cfg)
+        let mut pb = bincode::serde::decode_from_slice::<Self, _>(&bytes, cfg)
             .map(|(pb, _)| pb)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        pb.prune_expired();
+        pb
     }
 
-    /// Atomically persist `peers.dat` via temp-file + rename so crashes never truncate the peer book.
+    pub fn is_empty(&self) -> bool {
+        self.tried.is_empty()
+    }
+
+    pub fn contains(&self, addr_str: &str) -> bool {
+        self.tried.contains_key(addr_str)
+    }
+
+    pub fn prune_expired(&mut self) {
+        let now = now_unix_secs();
+        if now == 0 {
+            return;
+        }
+        self.tried
+            .retain(|_, ts| now.saturating_sub(*ts) <= PEER_EXPIRY_SECS);
+    }
+
+    /// Atomically persist `peers.dat` via temp-file + sync + rename.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> std::io::Result<()> {
+        use std::io::Write;
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -40,34 +73,46 @@ impl PeerBook {
         }
         let bytes = bincode::serde::encode_to_vec(self, bincode::config::standard())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        let tmp_path = path.with_extension("dat.tmp");
-        std::fs::write(&tmp_path, bytes)?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp_path, path)
     }
 
-    pub fn add(&mut self, addr: &Multiaddr) {
+    /// Record a peer address ONLY after a real connection handshake succeeded.
+    pub fn record_tried(&mut self, addr: &Multiaddr) {
         let s = addr.to_string();
-        if s.len() > 256 || self.addresses.contains(&s) {
+        if s.len() > 256 {
             return;
         }
-        if self.addresses.len() >= MAX_PEER_BOOK_ENTRIES {
-            // Randomized eviction defeats lexicographic eclipse poisoning!
+        let now = now_unix_secs();
+        if self.tried.contains_key(&s) {
+            self.tried.insert(s, now);
+            return;
+        }
+        self.prune_expired();
+        if self.tried.len() >= MAX_PEER_BOOK_ENTRIES {
             let mut rng = rand::rng();
-            let evict_idx = rng.random_range(0..self.addresses.len());
-            if let Some(victim) = self.addresses.iter().nth(evict_idx).cloned() {
-                self.addresses.remove(&victim);
+            let evict_idx = rng.random_range(0..self.tried.len());
+            if let Some(victim) = self.tried.keys().nth(evict_idx).cloned() {
+                self.tried.remove(&victim);
             }
         }
-        self.addresses.insert(s);
+        self.tried.insert(s, now);
     }
 
     pub fn parsed_addrs(&self) -> Vec<Multiaddr> {
+        let now = now_unix_secs();
         let mut addrs: Vec<Multiaddr> = self
-            .addresses
+            .tried
             .iter()
-            .filter_map(|s| s.parse::<Multiaddr>().ok())
+            .filter(|(_, ts)| now == 0 || now.saturating_sub(**ts) <= PEER_EXPIRY_SECS)
+            .filter_map(|(s, _)| s.parse::<Multiaddr>().ok())
             .collect();
-        // Fisher-Yates shuffle so dialing & PEX sampling are never lexicographically biased
         let mut rng = rand::rng();
         for i in (1..addrs.len()).rev() {
             let j = rng.random_range(0..=i);

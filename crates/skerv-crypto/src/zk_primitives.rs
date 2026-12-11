@@ -1,13 +1,12 @@
 //! Canonical field/word conversions and in-circuit cryptographic hash primitives
-//! shared across Skerv stealth addresses, the Depth-40 AOCL Merkle tree, and
-//! the Miden VM BLAKE3-256 ZK-STARK transaction circuit (`SKERV_TX_PROGRAM_V2`).
+//! shared across stealth addresses, the Depth-40 Append-Only Commitment List (AOCL) tree,
+//! and the Miden VM transaction STARK program (`SKERV_TX_PROGRAM`).
 
 use miden_crypto::hash::eidos::Eidos;
 use miden_vm::{processor::Felt, Word};
 use skerv_core::Hash;
 
-/// Depth of the Append-Only Commitment List Merkle tree (`2^40 = 1,099,511,627,776` notes =
-/// ~40,000 years of continuous full 4 MiB blocks).
+/// Depth of the Append-Only Commitment List (AOCL) Merkle tree (`2^40` leaves).
 pub const AOCL_TREE_DEPTH: u8 = 40;
 
 /// Domain separators inside the Miden VM transaction circuit.

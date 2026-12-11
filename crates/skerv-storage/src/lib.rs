@@ -1,19 +1,21 @@
-//! `redb`-backed eternal O(1)-RAM persistent blockchain storage:
-//! - `Pruned` mode: O(1)-RAM Depth-40 Frontier + disk-indexed Nullifier B-tree +
+//! `redb`-backed persistent blockchain storage:
+//! - `Pruned` mode: O(1)-RAM Depth-40 frontier + disk-indexed nullifier B-tree +
 //!   headers + last 2,048 full blocks.
-//! - `Archival` mode (default): Retains full unpruned blocks for eternal IBD plus historical
-//!   ML-KEM-1024 ciphertexts & 1-byte View Tags indefinitely for seed-phrase wallet recovery.
-//! - `NULLIFIERS_TABLE`: disk-indexed B-tree (`nullifier[32] -> block_height`) with 0% false
-//!   positives and zero RAM saturation across billions of transactions over centuries.
-//! - `BLOCK_NULLIFIERS_TABLE`: tracks nullifiers spent at each canonical height for O(reorg_txs)
-//!   atomic chain reorganization rollback.
+//! - `Archival` mode (default): retains full unpruned blocks plus historical
+//!   ML-KEM-1024 ciphertexts and 1-byte view tags for wallet recovery.
+//! - `NULLIFIERS_TABLE`: disk-indexed B-tree (`nullifier[32] -> block_height`) with zero false
+//!   positives.
+//! - `BLOCK_NULLIFIERS_TABLE`: tracks nullifiers spent at each canonical height for atomic
+//!   reorganization rollback.
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use skerv_core::{
     Block, BlockHeader, FeeRingBuffer, Hash, NodeMode, StealthOutputData, PRUNED_RETAIN_BLOCKS,
+    U256,
 };
 use skerv_crypto::MutatorSet;
+use std::collections::HashSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -47,7 +49,7 @@ pub enum StorageError {
     Codec(String),
 }
 
-/// Compact O(1)-size (`~4.8 KB` FOREVER!) consensus state snapshot per block hash.
+/// Compact consensus state snapshot per block hash (~2 KB).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     pub mutator_set: MutatorSet,
@@ -308,12 +310,11 @@ impl ChainStore {
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             let _ = side_tbl.remove(hash.as_bytes().as_slice());
 
-            // Atomic watermark-based pruning inside the SAME write transaction!
-            // Archival mode preserves full unpruned blocks so new nodes can ALWAYS sync IBD from Genesis,
-            // while pruning old snapshots & block_nullifiers beyond PRUNED_RETAIN_BLOCKS.
-            // Pruned/Miner modes also remove old blocks from BLOCKS_TABLE beyond PRUNED_RETAIN_BLOCKS.
-            if height > PRUNED_RETAIN_BLOCKS {
-                let target_prune = height - PRUNED_RETAIN_BLOCKS;
+            // Atomic watermark-based pruning inside the same write transaction.
+            // Keep snapshot at `height - PRUNED_RETAIN_BLOCKS` inclusive so a full depth-2048
+            // reorganization always has its common ancestor snapshot available.
+            if height > PRUNED_RETAIN_BLOCKS + 1 {
+                let target_prune = height - PRUNED_RETAIN_BLOCKS - 1;
                 let last_pruned = meta
                     .get("last_pruned_height")
                     .map_err(|e| StorageError::Db(e.to_string()))?
@@ -395,19 +396,33 @@ impl ChainStore {
                 .open_table(SIDE_BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
 
-            // Hard cap stored side blocks to prevent disk-exhaustion DoS; also delete evicted
-            // non-canonical headers so future fork sync never skips an evicted side block!
-            let mut existing: Vec<([u8; 32], u64)> = Vec::new();
+            // Cap stored side blocks to limit disk growth while protecting ancestors of
+            // active competing branches: evict leaf side blocks with lowest cumulative work first.
+            let mut existing: Vec<([u8; 32], u64, U256)> = Vec::new();
+            let mut referenced_parents: HashSet<[u8; 32]> = HashSet::new();
+            referenced_parents.insert(block.header.prev_hash.0);
             for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
                 let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
-                if let Ok(arr) = k.value().try_into() {
-                    existing.push((arr, v.value()));
+                if let Ok(arr) = <[u8; 32]>::try_from(k.value()) {
+                    let work = headers
+                        .get(arr.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        .and_then(|g| decode::<BlockHeader>(g.value()).ok())
+                        .map(|hdr| {
+                            referenced_parents.insert(hdr.prev_hash.0);
+                            hdr.cumulative_work
+                        })
+                        .unwrap_or(U256::ZERO);
+                    existing.push((arr, v.value(), work));
                 }
             }
             if existing.len() >= MAX_STORED_SIDE_BLOCKS {
-                existing.sort_by_key(|(_, h)| *h);
+                // Sort leaves (is_parent == false) before parents, then lowest cumulative work first.
+                existing.sort_by_key(|(h, height, work)| {
+                    (referenced_parents.contains(h), *work, *height)
+                });
                 let to_evict = existing.len() + 1 - MAX_STORED_SIDE_BLOCKS;
-                for (ev_hash, ev_height) in existing.into_iter().take(to_evict) {
+                for (ev_hash, ev_height, _) in existing.into_iter().take(to_evict) {
                     let _ = side_tbl.remove(ev_hash.as_slice());
                     let is_canonical = height_idx
                         .get(ev_height)
