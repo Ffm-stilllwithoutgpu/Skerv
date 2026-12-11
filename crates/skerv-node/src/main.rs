@@ -820,6 +820,13 @@ impl ChainState {
         if block.header.timestamp > unix_now().saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
             return Err("side block timestamp exceeds future cap".into());
         }
+        if self.store.get_hash_by_height(parent_blk.header.height).ok().flatten()
+            == Some(parent_blk.header.hash())
+        {
+            let recent_ts = self.recent_timestamps_at(parent_blk.header.height, MTP_WINDOW);
+            validate_timestamp(block.header.timestamp, &recent_ts, unix_now())
+                .map_err(|e| format!("side block timestamp invalid: {e}"))?;
+        }
         let expected_target = compute_next_target(
             &self.asert_anchor,
             parent_blk.header.height,

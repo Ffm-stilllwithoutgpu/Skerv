@@ -87,14 +87,14 @@ impl NotePlaintext {
     }
 }
 
-/// Dual-hash SP 800-227 hybrid shared-secret combiner fusing BOTH `BLAKE3-256` and `SHA3-512`
-/// over `(ss_mlkem || ss_hqc256 || ct_mlkem || ct_hqc256)`.
+/// Dual-hash shared-secret combiner fusing BOTH `BLAKE3-256` and `SHA3-512`
+/// over `(ss_mlkem || ct_mlkem)`.
 ///
 /// Produces independent 64-byte master secret material (zeroized on drop):
 /// - `k_aes256` (32 bytes, SHA3-512 domain)
 /// - `k_xchacha20` (32 bytes, BLAKE3-256 domain)
 /// - `aes_nonce_mask` (12 bytes)
-/// - `view_tag` (1 byte, depends on BOTH ML-KEM-1024 AND HQC-256!)
+/// - `view_tag` (1 byte, bound to ML-KEM-1024 + SHA3-512 & BLAKE3)
 /// - `one_time_salt` (32-byte canonical Miden Word)
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct HybridDerivedKeys {
@@ -745,11 +745,11 @@ mod tests {
         );
         assert_eq!(mlkem_dk1.encapsulation_key().to_bytes().len(), MLKEM1024_EK_LEN);
         let (ct, ss) = mlkem_dk1.encapsulation_key().encapsulate();
-        assert_eq!(mlkem_dk1.decapsulate(&ct).as_ref(), ss.as_ref());
+        assert_eq!(mlkem_dk1.decapsulate(&ct).as_slice(), ss.as_slice());
         let mut bad_ct_bytes = ct.as_slice().to_vec();
         bad_ct_bytes[0] ^= 0x01;
         let bad_ct: MlKemCiphertext<MlKem1024> = bad_ct_bytes.as_slice().try_into().unwrap();
-        assert_ne!(mlkem_dk1.decapsulate(&bad_ct).as_ref(), ss.as_ref());
+        assert_ne!(mlkem_dk1.decapsulate(&bad_ct).as_slice(), ss.as_slice());
     }
 
     #[test]
