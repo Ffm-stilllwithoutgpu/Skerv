@@ -72,8 +72,8 @@ futures = "0.3"
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
 strip = true
 panic = "unwind"
 debug = false
 overflow-checks = true
+build-override.opt-level = 3
