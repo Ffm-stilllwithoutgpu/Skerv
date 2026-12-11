@@ -10,7 +10,7 @@ Protocol parameters and trade-offs are documented in [SPEC.md](SPEC.md). Securit
 
 ## Binaries
 
-CLI binaries (prebuilt Linux x86_64 and Windows `.exe` builds are attached to GitHub releases):
+CLI binaries (prebuilt Linux x86_64 and Windows `.exe` builds are attached to releases):
 
 - `skrvd` — full node (`archival` by default; also `pruned` or `miner`) + authenticated local RPC
 - `skrv-miner` — CPU RandomX miner (Light mode ~256 MB RAM by default, `--fast` for 2.1 GB dataset)

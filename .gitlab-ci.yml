@@ -1,0 +1,124 @@
+stages:
+  - test
+  - build
+  - release
+
+variables:
+  CARGO_TERM_COLOR: "always"
+
+test:
+  stage: test
+  image: rust:latest
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends cmake g++
+    - cargo test --workspace --release --locked
+
+audit:
+  stage: test
+  image: debian:bookworm-slim
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar
+    - curl -sL https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz | tar -xz
+    - ./cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit audit -f Cargo.lock
+
+build-linux:
+  stage: build
+  image: rust:latest
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends cmake g++
+    - export RUSTFLAGS="--remap-path-prefix=${CI_PROJECT_DIR}=/skerv --remap-path-prefix=${CARGO_HOME:-/usr/local/cargo}=/cargo --remap-path-prefix=/tmp=/tmp"
+    - cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+    - mkdir -p dist-linux
+    - cp target/x86_64-unknown-linux-gnu/release/skrvd dist-linux/skrvd-linux-x86_64
+    - cp target/x86_64-unknown-linux-gnu/release/skrv-miner dist-linux/skrv-miner-linux-x86_64
+    - cp target/x86_64-unknown-linux-gnu/release/skrv-cli dist-linux/skrv-cli-linux-x86_64
+    - (cd dist-linux && sha256sum skrvd-linux-x86_64 skrv-miner-linux-x86_64 skrv-cli-linux-x86_64 > SHA256SUMS-linux.txt)
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - dist-linux/
+
+build-windows:
+  stage: build
+  tags:
+    - saas-windows-medium-amd64
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+  script:
+    - |
+      $ErrorActionPreference = "Stop"
+      $env:CARGO_HOME = "$env:USERPROFILE\.cargo"
+      $env:RUSTUP_HOME = "$env:USERPROFILE\.rustup"
+      $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+      if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+        choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
+        $env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
+      }
+      if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        Invoke-WebRequest -Uri "https://win.rustup.rs/x86_64" -OutFile "$env:TEMP\rustup-init.exe"
+        & "$env:TEMP\rustup-init.exe" -y --default-toolchain stable --profile minimal --no-modify-path
+        $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
+      }
+      rustc --version
+      cargo --version
+      $env:RUSTFLAGS = "--remap-path-prefix=$env:CI_PROJECT_DIR=/skerv --remap-path-prefix=$env:CARGO_HOME=/cargo"
+      cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+      New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+      Copy-Item target\x86_64-pc-windows-msvc\release\skrvd.exe dist-windows\skrvd.exe
+      Copy-Item target\x86_64-pc-windows-msvc\release\skrv-miner.exe dist-windows\skrv-miner.exe
+      Copy-Item target\x86_64-pc-windows-msvc\release\skrv-cli.exe dist-windows\skrv-cli.exe
+      $sums = @("skrvd.exe", "skrv-miner.exe", "skrv-cli.exe") | ForEach-Object {
+        $h = (Get-FileHash -Algorithm SHA256 "dist-windows\$_").Hash.ToLower()
+        "$h  $_"
+      }
+      $sums -join "`n" | Set-Content -NoNewline -Encoding Ascii dist-windows\SHA256SUMS-windows.txt
+      Add-Content -NoNewline -Encoding Ascii dist-windows\SHA256SUMS-windows.txt "`n"
+  artifacts:
+    expire_in: 7 days
+    paths:
+      - dist-windows/
+
+publish-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs:
+    - job: build-linux
+      artifacts: true
+    - job: build-windows
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  script:
+    - apk add --no-cache curl
+    - mkdir -p release-assets
+    - cp dist-linux/skrvd-linux-x86_64 dist-linux/skrv-miner-linux-x86_64 dist-linux/skrv-cli-linux-x86_64 release-assets/
+    - cp dist-windows/skrvd.exe dist-windows/skrv-miner.exe dist-windows/skrv-cli.exe release-assets/
+    - cat dist-linux/SHA256SUMS-linux.txt dist-windows/SHA256SUMS-windows.txt > release-assets/SHA256SUMS.txt
+    - |
+      PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/skerv/${CI_COMMIT_TAG}"
+      for f in skrvd-linux-x86_64 skrv-miner-linux-x86_64 skrv-cli-linux-x86_64 skrvd.exe skrv-miner.exe skrv-cli.exe SHA256SUMS.txt; do
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "release-assets/${f}" "${PKG_URL}/${f}"
+      done
+    - |
+      PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/skerv/${CI_COMMIT_TAG}"
+      release-cli create \
+        --name "Skerv ${CI_COMMIT_TAG}" \
+        --tag-name "${CI_COMMIT_TAG}" \
+        --description "Prebuilt CLI binaries for Windows (x86_64) and Linux (x86_64). Verify downloads against SHA256SUMS.txt." \
+        --assets-link "{\"name\":\"skrvd.exe\",\"url\":\"${PKG_URL}/skrvd.exe\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"skrv-miner.exe\",\"url\":\"${PKG_URL}/skrv-miner.exe\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"skrv-cli.exe\",\"url\":\"${PKG_URL}/skrv-cli.exe\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"skrvd-linux-x86_64\",\"url\":\"${PKG_URL}/skrvd-linux-x86_64\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"skrv-miner-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-miner-linux-x86_64\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"skrv-cli-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-cli-linux-x86_64\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${PKG_URL}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
