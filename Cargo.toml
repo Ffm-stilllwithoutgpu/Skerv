@@ -77,3 +77,11 @@ panic = "unwind"
 debug = false
 overflow-checks = true
 build-override.opt-level = 3
+build-override.overflow-checks = false
+
+[profile.release.package.triton-vm]
+opt-level = 2
+overflow-checks = false
+
+[profile.release.package.twenty-first]
+overflow-checks = false
