@@ -37,20 +37,13 @@ const DEPTH31_NODE_OFFSET: u64 = 1u64 << AOCL_TREE_DEPTH;
 /// Proof format version for Triton VM 9.1.0 (160-bit security, formal ZK).
 pub const STARK_PROOF_VERSION: u16 = 6;
 
-/// Lazily compiled canonical Triton VM transaction verification program (`SKERV_TX_PROGRAM`).
+/// Lazily parsed canonical Triton VM transaction verification program (`SKERV_TX_PROGRAM`).
 pub fn skerv_tx_program() -> &'static Program {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     PROGRAM.get_or_init(|| {
-        let merkle_steps_31 = triton_asm![merkle_step; 31];
-        triton_program! {
-            // 1. Read public inputs from Claim::input into RAM:
-            //    ram[0..=4]   = anchor_root
-            //    ram[5]       = anchor_height
-            //    ram[6]       = fee
-            //    ram[10..=14] = pub_nullifier_0
-            //    ram[15..=19] = pub_nullifier_1
-            //    ram[20..=24] = pub_out_commit_0
-            //    ram[25..=29] = pub_out_commit_1
+        let merkle_steps_31 = "                merkle_step\n".repeat(AOCL_TREE_DEPTH as usize);
+        let code = format!(
+            r#"
             read_io 5 push 0 write_mem 5 pop 1
             read_io 1 push 5 write_mem 1 pop 1
             read_io 1 push 6 write_mem 1 pop 1
@@ -58,11 +51,9 @@ pub fn skerv_tx_program() -> &'static Program {
             read_io 5 push 15 write_mem 5 pop 1
             read_io 5 push 20 write_mem 5 pop 1
             read_io 5 push 25 write_mem 5 pop 1
-            // Read 8 lossless u32 elements of outputs_payload_hash (256 bits)
             read_io 5 pop 5
             read_io 3 pop 3
 
-            // 2. Validate anchor_height <= 2^60 and fee <= EXACT_MAX_SUPPLY
             push 5 read_mem 1 pop 1
             push {MAX_ANCHOR_HEIGHT}
             call assert_u64_le
@@ -71,44 +62,35 @@ pub fn skerv_tx_program() -> &'static Program {
             push {EXACT_MAX_SUPPLY}
             call assert_u64_le
 
-            // Initialize in_sum (ram[40]) = 0, out_sum (ram[41]) = fee
             push 0 push 40 write_mem 1 pop 1
             push 6 read_mem 1 pop 1 push 41 write_mem 1 pop 1
 
-            // 3. Branchlessly verify Input 0 and Input 1 against pub_nullifier_0 and pub_nullifier_1
             call verify_input
             push 14 read_mem 5 pop 1 assert_vector pop 5
 
             call verify_input
             push 19 read_mem 5 pop 1 assert_vector pop 5
 
-            // 4. Verify Output 0 and Output 1 against pub_out_commit_0 and pub_out_commit_1
             call verify_output
             push 24 read_mem 5 pop 1 assert_vector pop 5
 
             call verify_output
             push 29 read_mem 5 pop 1 assert_vector pop 5
 
-            // 5. Value conservation: in0 + in1 == out0 + out1 + fee
             push 40 read_mem 1 pop 1
             push 41 read_mem 1 pop 1
             eq assert
 
-            // 6. Distinct nullifiers (nullifier_0 != nullifier_1)
             push 19 read_mem 5 pop 1
             push 14 read_mem 5 pop 1
             call assert_digests_ne
 
-            // 7. Distinct output commitments (out_commit_0 != out_commit_1)
             push 29 read_mem 5 pop 1
             push 24 read_mem 5 pop 1
             call assert_digests_ne
 
             halt
 
-            // Assert unsigned 64-bit a <= b (for any canonical Goldilocks elements a, b < P).
-            // Stack before: _ a b
-            // Stack after:  _
             assert_u64_le:
                 split
                 pick 2
@@ -127,9 +109,6 @@ pub fn skerv_tx_program() -> &'static Program {
                 assert
                 return
 
-            // Assert two 5-element Tip5 digests on stack are not equal.
-            // Stack before: _ b4 b3 b2 b1 b0 a4 a3 a2 a1 a0
-            // Stack after:  _
             assert_digests_ne:
                 pick 5 eq place 8
                 pick 4 eq place 6
@@ -140,69 +119,54 @@ pub fn skerv_tx_program() -> &'static Program {
                 push 0 eq assert
                 return
 
-            // Constant-path verification of one input (real or zero-value dummy).
-            // Returns selected 5-element nullifier on stack: _ sel4 sel3 sel2 sel1 sel0.
             verify_input:
-                // Divine [unlock_height, amount, leaf_index, is_dummy] -> ram[50..=53]
                 divine 4 push 50 write_mem 4 pop 1
 
-                // Enforce is_dummy in {0, 1} via is_dummy * (is_dummy - 1) == 0
                 push 50 read_mem 1 pop 1
                 dup 0 push -1 add mul push 0 eq assert
 
-                // Enforce leaf_index < 2^31 (hi == 0 && lo < 2^31)
                 push 51 read_mem 1 pop 1 split
                 swap 1 push 0 eq assert
                 push {DEPTH31_NODE_OFFSET} swap 1 lt assert
 
-                // Enforce amount <= EXACT_MAX_SUPPLY
                 push 52 read_mem 1 pop 1
                 push {EXACT_MAX_SUPPLY}
                 call assert_u64_le
 
-                // Enforce is_dummy == 1 => amount == 0
                 push 50 read_mem 1 pop 1
                 push 52 read_mem 1 pop 1
                 mul push 0 eq assert
 
-                // Enforce input maturity: unlock_height <= anchor_height
                 push 53 read_mem 1 pop 1
                 push 5 read_mem 1 pop 1
                 call assert_u64_le
 
-                // Accumulate in_sum += amount
                 push 40 read_mem 1 pop 1
                 push 52 read_mem 1 pop 1
                 add push 40 write_mem 1 pop 1
 
-                // Ownership: owner_pk = Tip5(Tip5(DOM_SPEND_ROOT, spend_secret), one_time_salt)
-                divine 5                                    // one_time_salt
-                divine 5 push 55 write_mem 5 pop 1          // spend_secret -> ram[55..=59]
+                divine 5
+                divine 5 push 55 write_mem 5 pop 1
                 push 59 read_mem 5 pop 1
                 push 0 push 0 push 0 push 0 push 1
-                hash                                        // spend_root
-                hash                                        // owner_pk
+                hash
+                hash
 
-                // Note commitment: Tip5(Tip5([amount, unlock_height, 0, 0, 0], owner_pk), randomness)
                 push 0 push 0 push 0
                 push 53 read_mem 1 pop 1
                 push 52 read_mem 1 pop 1
-                hash                                        // inner
+                hash
                 push 65 write_mem 5 pop 1
-                divine 5 push 60 write_mem 5 pop 1          // randomness -> ram[60..=64]
+                divine 5 push 60 write_mem 5 pop 1
                 push 64 read_mem 5 pop 1
                 push 69 read_mem 5 pop 1
-                hash                                        // in_commit
+                hash
                 push 65 write_mem 5 pop 1
 
-                // Branchless Depth-31 Merkle membership (31 unrolled merkle_steps)
-                push 50 read_mem 1 pop 1 push 0 eq          // not_dummy = (is_dummy == 0)
+                push 50 read_mem 1 pop 1 push 0 eq
                 push 51 read_mem 1 pop 1 addi {DEPTH31_NODE_OFFSET}
                 push 69 read_mem 5 pop 1
-                {&merkle_steps_31}
-
-                // Stack: _ not_dummy 1 r4 r3 r2 r1 r0
-                // Check not_dummy * (r_k - anchor_root[k]) == 0 for k = 0..5
+{merkle_steps_31}
                 push 0 read_mem 1 pop 1 push -1 mul add dup 6 mul push 0 eq assert
                 push 1 read_mem 1 pop 1 push -1 mul add dup 5 mul push 0 eq assert
                 push 2 read_mem 1 pop 1 push -1 mul add dup 4 mul push 0 eq assert
@@ -210,7 +174,6 @@ pub fn skerv_tx_program() -> &'static Program {
                 push 4 read_mem 1 pop 1 push -1 mul add dup 2 mul push 0 eq assert
                 assert pop 1
 
-                // Real nullifier: Tip5(Tip5(DOM_NULLIFIER, Tip5(commit, [leaf_idx,0,0,0,0])), spend_secret)
                 push 0 push 0 push 0 push 0
                 push 51 read_mem 1 pop 1
                 push 69 read_mem 5 pop 1
@@ -223,13 +186,11 @@ pub fn skerv_tx_program() -> &'static Program {
                 hash
                 push 75 write_mem 5 pop 1
 
-                // Dummy nullifier: Tip5(DOM_DUMMY_NULL, randomness)
                 push 64 read_mem 5 pop 1
                 push 0 push 0 push 0 push 0 push 4
                 hash
                 push 80 write_mem 5 pop 1
 
-                // Branchless nullifier select: sel_k = real_k + is_dummy * (dummy_k - real_k)
                 push 50 read_mem 1 pop 1
                 push 79 read_mem 1 pop 1 push 84 read_mem 1 pop 1 dup 1 push -1 mul add dup 2 mul add
                 push 78 read_mem 1 pop 1 push 83 read_mem 1 pop 1 dup 1 push -1 mul add dup 3 mul add
@@ -239,37 +200,33 @@ pub fn skerv_tx_program() -> &'static Program {
                 pick 5 pop 1
                 return
 
-            // Verify one output note and return its 5-element commitment on stack.
             verify_output:
-                // Divine [unlock_height, amount] -> ram[52]=amount, ram[53]=unlock_height
                 divine 2 push 52 write_mem 2 pop 1
 
-                // Enforce amount <= EXACT_MAX_SUPPLY
                 push 52 read_mem 1 pop 1
                 push {EXACT_MAX_SUPPLY}
                 call assert_u64_le
 
-                // Accumulate out_sum += amount
                 push 41 read_mem 1 pop 1
                 push 52 read_mem 1 pop 1
                 add push 41 write_mem 1 pop 1
 
-                // Enforce output maturity: anchor_height + MIN_OUTPUT_UNLOCK_OFFSET <= unlock_height
                 push 5 read_mem 1 pop 1
                 addi {MIN_OUTPUT_UNLOCK_OFFSET}
                 push 53 read_mem 1 pop 1
                 call assert_u64_le
 
-                // Output commitment: Tip5(Tip5([amount, unlock_height, 0, 0, 0], owner_pk), randomness)
-                divine 5                                    // randomness
-                divine 5                                    // owner_pk
+                divine 5
+                divine 5
                 push 0 push 0 push 0
                 push 53 read_mem 1 pop 1
                 push 52 read_mem 1 pop 1
                 hash
                 hash
                 return
-        }
+            "#
+        );
+        Program::from_code(&code).expect("failed to parse SKERV_TX_PROGRAM")
     })
 }
 

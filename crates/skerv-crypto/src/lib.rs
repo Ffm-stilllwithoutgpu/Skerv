@@ -1,4 +1,3 @@
-#![recursion_limit = "4096"]
 //! Post-quantum stealth addressing, Depth-31 commitment tree (`MutatorSet`),
 //! and Triton VM (`9.1.0`) 160-bit zero-knowledge STARK transaction proofs.
 
