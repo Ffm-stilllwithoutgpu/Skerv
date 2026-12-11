@@ -21,7 +21,7 @@ use skerv_crypto::{
     TxWitness,
 };
 use skerv_storage::ArchivedStealthRecord;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,6 +33,7 @@ const ARGON2_T_COST: u32 = 4;
 const ARGON2_P_COST: u32 = 1;
 const WALLET_FILE_VERSION: u16 = 3;
 const WALLET_CACHE_VERSION: u16 = 3;
+const WALLET_CONTACTS_VERSION: u16 = 1;
 const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
 
 #[derive(Parser, Debug)]
@@ -87,8 +88,17 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Print the wallet's receiving address (no password required).
-    Address,
+    /// Print the wallet's receiving address or visual fingerprint (no password required).
+    Address {
+        /// Print only the 16-character verification fingerprint (XXXX-XXXX-XXXX-XXXX).
+        #[arg(long, default_value_t = false)]
+        fingerprint: bool,
+    },
+    /// Manage the local encrypted address book (<wallet>.contacts).
+    Contacts {
+        #[command(subcommand)]
+        action: ContactAction,
+    },
     /// Export the wallet's watch-only key (skrvview1..., no spend capability).
     ExportViewKey,
     /// Scan an archival node using a watch-only key.
@@ -103,7 +113,7 @@ enum Commands {
     History,
     /// Create and broadcast a 2-in / 2-out transaction.
     Send {
-        /// Recipient address (skrv1...).
+        /// Recipient address (skrv1...) or saved contact alias.
         #[arg(long)]
         to: String,
         /// Amount in SKRV (up to 8 decimal places, e.g. "1.5" or "0.00001").
@@ -124,6 +134,35 @@ enum Commands {
         /// Skip interactive confirmation prompt.
         #[arg(short = 'y', long, default_value_t = false)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ContactAction {
+    /// Save a recipient skrv1... address under a local alias.
+    Add {
+        /// Local alias (alphanumeric, '-', '_', '.'; must not start with skrv1).
+        name: String,
+        /// Recipient skrv1... address.
+        address: String,
+        /// Overwrite an existing contact with the same name.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// List saved contacts with their verification fingerprints.
+    List,
+    /// Show the full address and fingerprint for a saved contact.
+    Show {
+        /// Contact alias.
+        name: String,
+        /// Print only the raw skrv1... address.
+        #[arg(long, default_value_t = false)]
+        address_only: bool,
+    },
+    /// Remove a contact from the encrypted address book.
+    Remove {
+        /// Contact alias.
+        name: String,
     },
 }
 
@@ -163,6 +202,22 @@ struct WalletCachePlaintext {
 /// Encrypted on-disk incremental scan cache.
 #[derive(Serialize, Deserialize)]
 struct EncryptedWalletCacheFile {
+    version: u16,
+    nonce_hex: String,
+    ciphertext_hex: String,
+}
+
+/// Plaintext payload for the encrypted local address book (<wallet>.contacts).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WalletContactsPlaintext {
+    version: u16,
+    wallet_address: String,
+    entries: BTreeMap<String, String>,
+}
+
+/// Encrypted on-disk local address book.
+#[derive(Serialize, Deserialize)]
+struct EncryptedWalletContactsFile {
     version: u16,
     nonce_hex: String,
     ciphertext_hex: String,
@@ -683,6 +738,219 @@ fn wallet_cache_path(wallet_path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn wallet_contacts_path(wallet_path: &Path) -> PathBuf {
+    let mut os = wallet_path.as_os_str().to_os_string();
+    os.push(".contacts");
+    PathBuf::from(os)
+}
+
+fn validate_contact_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty() || name.len() > 64 {
+        anyhow::bail!("contact alias must be 1 to 64 characters");
+    }
+    if name.to_ascii_lowercase().starts_with("skrv1") {
+        anyhow::bail!("contact alias must not start with 'skrv1'");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        anyhow::bail!("contact alias may only contain ASCII letters, digits, '-', '_', and '.'");
+    }
+    Ok(())
+}
+
+/// Derive address-book encryption keys from BOTH the unlocked wallet password master key AND view key.
+fn expand_contacts_keys(
+    wallet_master: &[u8; 64],
+    view_key_encoded: &str,
+    nonce24: &[u8; 24],
+) -> ([u8; 32], [u8; 12], [u8; 32]) {
+    let mut s3 = Sha3_512::new();
+    s3.update(b"SKERV_WALLET_CONTACTS_V1_AES256_SHA3");
+    s3.update(wallet_master);
+    s3.update(view_key_encoded.as_bytes());
+    let mut s3_out = s3.finalize();
+    let mut k_aes = [0u8; 32];
+    k_aes.copy_from_slice(&s3_out[..32]);
+    let mut aes_nonce = [0u8; 12];
+    for i in 0..12 {
+        aes_nonce[i] = nonce24[i] ^ nonce24[12 + i] ^ s3_out[32 + i];
+    }
+    s3_out.zeroize();
+
+    let mut b3 = blake3::Hasher::new();
+    b3.update(b"SKERV_WALLET_CONTACTS_V1_XCHACHA20_B3");
+    b3.update(wallet_master);
+    b3.update(view_key_encoded.as_bytes());
+    let k_chacha = *b3.finalize().as_bytes();
+    (k_aes, aes_nonce, k_chacha)
+}
+
+fn encrypt_wallet_contacts(
+    contacts: &WalletContactsPlaintext,
+    wallet_master: &[u8; 64],
+    view_key_encoded: &str,
+) -> anyhow::Result<EncryptedWalletContactsFile> {
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut nonce)?;
+    let (k_aes_raw, aes_nonce, k_chacha_raw) =
+        expand_contacts_keys(wallet_master, view_key_encoded, &nonce);
+    let k_aes = Zeroizing::new(k_aes_raw);
+    let k_chacha = Zeroizing::new(k_chacha_raw);
+
+    let raw = Zeroizing::new(
+        bincode::serde::encode_to_vec(contacts, bincode::config::standard())
+            .map_err(|e| anyhow::anyhow!("contacts encode failed: {e}"))?,
+    );
+
+    let aes = Aes256GcmSiv::new_from_slice(k_aes.as_slice())
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV init failed"))?;
+    let inner = Zeroizing::new(
+        aes.encrypt(
+            &AesNonce::from(aes_nonce),
+            Payload {
+                msg: raw.as_slice(),
+                aad: contacts.wallet_address.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("wallet contacts inner encryption failed"))?,
+    );
+
+    let chacha = XChaCha20Poly1305::new_from_slice(k_chacha.as_slice())
+        .map_err(|_| anyhow::anyhow!("XChaCha20-Poly1305 init failed"))?;
+    let ciphertext = chacha
+        .encrypt(
+            &XNonce::from(nonce),
+            Payload {
+                msg: inner.as_slice(),
+                aad: contacts.wallet_address.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("wallet contacts outer encryption failed"))?;
+
+    Ok(EncryptedWalletContactsFile {
+        version: WALLET_CONTACTS_VERSION,
+        nonce_hex: hex::encode(nonce),
+        ciphertext_hex: hex::encode(ciphertext),
+    })
+}
+
+fn decrypt_wallet_contacts(
+    enc: &EncryptedWalletContactsFile,
+    wallet_master: &[u8; 64],
+    view_key_encoded: &str,
+    expected_address: &str,
+) -> anyhow::Result<WalletContactsPlaintext> {
+    if enc.version != WALLET_CONTACTS_VERSION {
+        anyhow::bail!("unsupported wallet contacts version {}", enc.version);
+    }
+    let nonce_bytes = hex::decode(&enc.nonce_hex)?;
+    if nonce_bytes.len() != 24 {
+        anyhow::bail!("invalid wallet contacts nonce length");
+    }
+    let mut nonce = [0u8; 24];
+    nonce.copy_from_slice(&nonce_bytes);
+    let ciphertext = hex::decode(&enc.ciphertext_hex)?;
+
+    let (k_aes_raw, aes_nonce, k_chacha_raw) =
+        expand_contacts_keys(wallet_master, view_key_encoded, &nonce);
+    let k_aes = Zeroizing::new(k_aes_raw);
+    let k_chacha = Zeroizing::new(k_chacha_raw);
+
+    let chacha = XChaCha20Poly1305::new_from_slice(k_chacha.as_slice())
+        .map_err(|_| anyhow::anyhow!("XChaCha20-Poly1305 init failed"))?;
+    let inner = Zeroizing::new(
+        chacha
+            .decrypt(
+                &XNonce::from(nonce),
+                Payload {
+                    msg: ciphertext.as_slice(),
+                    aad: expected_address.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow::anyhow!("wallet contacts outer decryption failed"))?,
+    );
+
+    let aes = Aes256GcmSiv::new_from_slice(k_aes.as_slice())
+        .map_err(|_| anyhow::anyhow!("AES-256-GCM-SIV init failed"))?;
+    let pt = Zeroizing::new(
+        aes.decrypt(
+            &AesNonce::from(aes_nonce),
+            Payload {
+                msg: inner.as_slice(),
+                aad: expected_address.as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("wallet contacts inner decryption failed"))?,
+    );
+
+    let (contacts, _): (WalletContactsPlaintext, usize) =
+        bincode::serde::decode_from_slice(pt.as_slice(), bincode::config::standard())
+            .map_err(|e| anyhow::anyhow!("wallet contacts decode failed: {e}"))?;
+    if contacts.version != WALLET_CONTACTS_VERSION || contacts.wallet_address != expected_address {
+        anyhow::bail!("wallet contacts metadata mismatch");
+    }
+    Ok(contacts)
+}
+
+fn load_wallet_contacts(
+    wallet_path: &Path,
+    wallet_master: &[u8; 64],
+    keys: &StealthWalletKeys,
+    wallet_address: &str,
+) -> anyhow::Result<WalletContactsPlaintext> {
+    let path = wallet_contacts_path(wallet_path);
+    if !path.exists() {
+        return Ok(WalletContactsPlaintext {
+            version: WALLET_CONTACTS_VERSION,
+            wallet_address: wallet_address.to_string(),
+            entries: BTreeMap::new(),
+        });
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("failed to read contacts at {}: {e}", path.display()))?;
+    let enc: EncryptedWalletContactsFile = serde_json::from_str(&text)
+        .map_err(|e| anyhow::anyhow!("invalid contacts file at {}: {e}", path.display()))?;
+    let vk_enc = Zeroizing::new(keys.view_keys().encode());
+    decrypt_wallet_contacts(&enc, wallet_master, vk_enc.as_str(), wallet_address)
+}
+
+fn save_wallet_contacts(
+    wallet_path: &Path,
+    contacts: &WalletContactsPlaintext,
+    wallet_master: &[u8; 64],
+    keys: &StealthWalletKeys,
+) -> anyhow::Result<()> {
+    let path = wallet_contacts_path(wallet_path);
+    let vk_enc = Zeroizing::new(keys.view_keys().encode());
+    let enc = encrypt_wallet_contacts(contacts, wallet_master, vk_enc.as_str())?;
+    let json = serde_json::to_string_pretty(&enc)?;
+    write_file_atomic_secure(&path, json.as_bytes())
+}
+
+fn resolve_recipient(
+    to: &str,
+    wallet_path: &Path,
+    wallet_master: &[u8; 64],
+    keys: &StealthWalletKeys,
+    wallet_address: &str,
+) -> anyhow::Result<(StealthAddress, String)> {
+    let trimmed = to.trim();
+    if trimmed.starts_with("skrv1") {
+        let addr = StealthAddress::decode(trimmed)?;
+        return Ok((addr, short_addr(trimmed)));
+    }
+    let contacts = load_wallet_contacts(wallet_path, wallet_master, keys, wallet_address)?;
+    let stored = contacts.entries.get(trimmed).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown contact '{trimmed}' (pass a full skrv1... address or add it with `skrv-cli contacts add`)"
+        )
+    })?;
+    let addr = StealthAddress::decode(stored)?;
+    Ok((addr, format!("{trimmed} ({})", short_addr(stored))))
+}
+
 /// Derive cache encryption keys from BOTH the unlocked wallet password master key AND view key.
 fn expand_cache_keys(
     wallet_master: &[u8; 64],
@@ -1158,16 +1426,19 @@ async fn main() -> anyhow::Result<()> {
             let mut seed = Zeroizing::new(mnemonic.to_seed(""));
             let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
-            let address = keys.public_address().encode();
+            let pub_addr = keys.public_address();
+            let address = pub_addr.encode();
 
             let wf = encrypt_wallet_file(phrase.as_str(), &address, pw.as_str())?;
             write_wallet_secure(&cli.wallet, &wf, force)?;
             let _ = std::fs::remove_file(wallet_cache_path(&cli.wallet));
+            let _ = std::fs::remove_file(wallet_contacts_path(&cli.wallet));
 
             println!("Wallet saved to {}", cli.wallet.display());
             println!("\n24-word seed phrase (write down and store offline):");
             print_mnemonic_grid(phrase.as_str());
             println!("\nAddress:\n{address}");
+            println!("\nFingerprint: {}", pub_addr.fingerprint());
         }
 
         Commands::Recover {
@@ -1194,7 +1465,8 @@ async fn main() -> anyhow::Result<()> {
             let mut seed = Zeroizing::new(parsed.to_seed(""));
             let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
-            let address = keys.public_address().encode();
+            let pub_addr = keys.public_address();
+            let address = pub_addr.encode();
 
             let norm_phrase = Zeroizing::new(parsed.to_string());
             let wf = encrypt_wallet_file(norm_phrase.as_str(), &address, pw.as_str())?;
@@ -1203,11 +1475,76 @@ async fn main() -> anyhow::Result<()> {
 
             println!("Wallet recovered to {}", cli.wallet.display());
             println!("Address:\n{address}");
+            println!("Fingerprint: {}", pub_addr.fingerprint());
         }
 
-        Commands::Address => {
+        Commands::Address { fingerprint } => {
             let wf = load_wallet_meta(&cli.wallet)?;
-            println!("{}", wf.address);
+            if fingerprint {
+                let addr = StealthAddress::decode(&wf.address)?;
+                println!("{}", addr.fingerprint());
+            } else {
+                println!("{}", wf.address);
+            }
+        }
+
+        Commands::Contacts { ref action } => {
+            let (wf, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let mut contacts =
+                load_wallet_contacts(&cli.wallet, &master, &keys, &wf.address)?;
+            match action {
+                ContactAction::Add {
+                    name,
+                    address,
+                    force,
+                } => {
+                    validate_contact_name(name)?;
+                    let parsed = StealthAddress::decode(address)?;
+                    let canonical = parsed.encode();
+                    if contacts.entries.contains_key(name) && !*force {
+                        anyhow::bail!(
+                            "contact '{name}' already exists (pass --force to overwrite)"
+                        );
+                    }
+                    contacts.entries.insert(name.clone(), canonical);
+                    save_wallet_contacts(&cli.wallet, &contacts, &master, &keys)?;
+                    println!("Saved contact '{name}' (fingerprint: {})", parsed.fingerprint());
+                }
+                ContactAction::List => {
+                    if contacts.entries.is_empty() {
+                        println!("No saved contacts.");
+                    } else {
+                        println!("{:<20} {:<21} {}", "Alias", "Fingerprint", "Address");
+                        for (name, addr_str) in &contacts.entries {
+                            let fp = StealthAddress::decode(addr_str)
+                                .map(|a| a.fingerprint())
+                                .unwrap_or_else(|_| "INVALID".to_string());
+                            println!("{:<20} {:<21} {}", name, fp, short_addr(addr_str));
+                        }
+                    }
+                }
+                ContactAction::Show { name, address_only } => {
+                    let addr_str = contacts
+                        .entries
+                        .get(name)
+                        .ok_or_else(|| anyhow::anyhow!("contact '{name}' not found"))?;
+                    let parsed = StealthAddress::decode(addr_str)?;
+                    if *address_only {
+                        println!("{addr_str}");
+                    } else {
+                        println!("Alias:       {name}");
+                        println!("Fingerprint: {}", parsed.fingerprint());
+                        println!("Address:\n{addr_str}");
+                    }
+                }
+                ContactAction::Remove { name } => {
+                    if contacts.entries.remove(name).is_none() {
+                        anyhow::bail!("contact '{name}' not found");
+                    }
+                    save_wallet_contacts(&cli.wallet, &contacts, &master, &keys)?;
+                    println!("Removed contact '{name}'.");
+                }
+            }
         }
 
         Commands::ExportViewKey => {
@@ -1447,8 +1784,9 @@ async fn main() -> anyhow::Result<()> {
             ref max_fee,
             yes,
         } => {
-            let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
-            let recipient = StealthAddress::decode(to)?;
+            let (wf, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let (recipient, recipient_label) =
+                resolve_recipient(to, &cli.wallet, &master, &keys, &wf.address)?;
             let send_atomic = parse_skrv_amount(amount)?;
             let max_fee_atomic = parse_skrv_amount(max_fee)?;
             let (client, rpc_base) = build_rpc_client(&cli)?;
@@ -1510,8 +1848,9 @@ async fn main() -> anyhow::Result<()> {
 
             let change = in_sum - required;
             let summary = format!(
-                "Transaction summary:\n  To:     {}\n  Amount: {} SKRV\n  Fee:    {} SKRV\n  Change: {} SKRV\n  Total:  {} SKRV",
-                short_addr(to),
+                "Transaction summary:\n  To:          {}\n  Fingerprint: {}\n  Amount:      {} SKRV\n  Fee:         {} SKRV\n  Change:      {} SKRV\n  Total:       {} SKRV",
+                recipient_label,
+                recipient.fingerprint(),
                 format_skrv(send_atomic),
                 format_skrv(fee),
                 format_skrv(change),
@@ -1785,5 +2124,52 @@ mod tests {
         raw_ct[0] ^= 0x01;
         tampered.ciphertext_hex = hex::encode(raw_ct);
         assert!(decrypt_wallet_cache(&tampered, &master, &vk_enc, &addr).is_err());
+    }
+
+    #[test]
+    fn test_encrypted_contacts_roundtrip_and_tamper_rejection() {
+        assert!(validate_contact_name("alice").is_ok());
+        assert!(validate_contact_name("cold-vault_1.main").is_ok());
+        assert!(validate_contact_name("").is_err());
+        assert!(validate_contact_name("bad alias").is_err());
+        assert!(validate_contact_name("skrv1anything").is_err());
+        assert!(validate_contact_name("SKRV1UPPER").is_err());
+
+        let owner = StealthWalletKeys::from_master_seed(b"contacts-owner-seed-material-32!");
+        let alice = StealthWalletKeys::from_master_seed(b"contacts-alice-seed-material-32!");
+        let owner_addr = owner.public_address().encode();
+        let alice_addr = alice.public_address().encode();
+        let vk_enc = owner.view_keys().encode();
+        let master = [0x3Cu8; 64];
+
+        let mut entries = BTreeMap::new();
+        entries.insert("alice".to_string(), alice_addr.clone());
+        let book = WalletContactsPlaintext {
+            version: WALLET_CONTACTS_VERSION,
+            wallet_address: owner_addr.clone(),
+            entries,
+        };
+
+        let enc = encrypt_wallet_contacts(&book, &master, &vk_enc).unwrap();
+        let dec = decrypt_wallet_contacts(&enc, &master, &vk_enc, &owner_addr).unwrap();
+        assert_eq!(dec, book);
+        assert_eq!(
+            StealthAddress::decode(&dec.entries["alice"]).unwrap().fingerprint(),
+            alice.public_address().fingerprint()
+        );
+
+        let wrong_master = [0xC3u8; 64];
+        assert!(decrypt_wallet_contacts(&enc, &wrong_master, &vk_enc, &owner_addr).is_err());
+        assert!(decrypt_wallet_contacts(&enc, &master, &vk_enc, "skrv1wrong").is_err());
+        assert!(
+            decrypt_wallet_contacts(&enc, &master, &alice.view_keys().encode(), &owner_addr)
+                .is_err()
+        );
+
+        let mut tampered = enc;
+        let mut raw_ct = hex::decode(&tampered.ciphertext_hex).unwrap();
+        raw_ct[0] ^= 0x01;
+        tampered.ciphertext_hex = hex::encode(raw_ct);
+        assert!(decrypt_wallet_contacts(&tampered, &master, &vk_enc, &owner_addr).is_err());
     }
 }

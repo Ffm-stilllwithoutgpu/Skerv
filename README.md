@@ -44,10 +44,12 @@ skrvd
 # mine (~256 MB RAM; add --fast for 2.1 GB dataset, or save address in ~/.skerv/miner.address)
 skrv-miner --address-file miner.address --threads 2
 
-# check balance, view history, send, or merge notes
+# check balance, manage local encrypted contacts, send, or merge notes
+skrv-cli --wallet wallet.dat address --fingerprint
+skrv-cli --wallet wallet.dat contacts add alice <skrv1_ADDR>
 skrv-cli --wallet wallet.dat balance
 skrv-cli --wallet wallet.dat history
-skrv-cli --wallet wallet.dat send --to <ADDR> --amount 1.25
+skrv-cli --wallet wallet.dat send --to alice --amount 1.25
 skrv-cli --wallet wallet.dat consolidate
 ```
 

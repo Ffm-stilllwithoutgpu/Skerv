@@ -257,6 +257,33 @@ impl StealthAddress {
         })
     }
 
+    /// Return a 16-character visual verification fingerprint (`XXXX-XXXX-XXXX-XXXX`)
+    /// derived from `BLAKE3 XOR SHA3-512` over `(kem_ek_bytes || spend_root_hash)`.
+    /// Display-only: cannot be used in place of the full `skrv1...` address.
+    pub fn fingerprint(&self) -> String {
+        let sr = self.spend_root_hash.to_bytes();
+        let mut b3 = blake3::Hasher::new();
+        b3.update(b"SKERV_ADDRESS_FINGERPRINT_V1");
+        b3.update(&self.kem_ek_bytes);
+        b3.update(&sr);
+        let b3_out = b3.finalize();
+
+        let mut s3 = Sha3_512::new();
+        s3.update(b"SKERV_ADDRESS_FINGERPRINT_V1");
+        s3.update(&self.kem_ek_bytes);
+        s3.update(&sr);
+        let s3_out = s3.finalize();
+
+        let mut fp = [0u8; 8];
+        for i in 0..8 {
+            fp[i] = b3_out.as_bytes()[i] ^ s3_out[i];
+        }
+        format!(
+            "{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}",
+            fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7]
+        )
+    }
+
     /// Encapsulate a constant-size ML-KEM-1024 stealth output to this address:
     /// 1. Run FIPS 203 `ML-KEM-1024.Encaps`.
     /// 2. Combine shared secret + ciphertext via `BLAKE3 + SHA3-512`.
@@ -822,5 +849,13 @@ mod tests {
         assert_eq!(output.kem_ciphertext.len(), MLKEM1024_CT_LEN);
         assert_eq!(output.encrypted_note.len(), NOTE_CIPHERTEXT_FIXED_LEN);
         assert!(scanner.try_scan_output(&output).unwrap().is_some());
+
+        let fp = bob_addr.fingerprint();
+        assert_eq!(fp.len(), 19);
+        assert_eq!(fp.chars().filter(|&c| c == '-').count(), 3);
+        assert_eq!(fp, StealthAddress::decode(&encoded).unwrap().fingerprint());
+
+        let alice = StealthWalletKeys::from_master_seed(b"bench-alice-seed-material-32byt!");
+        assert_ne!(fp, alice.public_address().fingerprint());
     }
 }
