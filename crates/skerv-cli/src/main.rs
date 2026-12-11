@@ -24,7 +24,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
 use skerv_core::{
-    Hash, Transaction, TxInputData, ATOMIC_UNITS_PER_SKRV, TRANSFER_MATURITY,
+    Hash, Transaction, TxInputData, ATOMIC_UNITS_PER_SKRV, MIN_OUTPUT_UNLOCK_OFFSET,
 };
 use skerv_crypto::{
     LocalAoclTree, NotePlaintext, NoteWitness, NullifierAcc, StarkProver, StealthAddress,
@@ -33,7 +33,7 @@ use skerv_crypto::{
 use skerv_storage::ArchivedStealthRecord;
 use std::path::PathBuf;
 use std::time::Duration;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Paranoid Argon2id KDF parameters: 128 MiB RAM, 4 iterations, 1 lane, 64-byte dual-cipher master key.
 const ARGON2_M_COST_KIB: u32 = 131_072;
@@ -108,6 +108,15 @@ enum Commands {
         /// Exact decimal amount in SKRV (up to 8 decimal places, e.g. "1.5" or "0.00050000").
         #[arg(long)]
         amount: String,
+        /// Maximum uniform fee willing to pay in SKRV (safety guard against fee spikes/malicious RPC).
+        #[arg(long, default_value = "1.0")]
+        max_fee: String,
+    },
+    /// Consolidate the 2 largest mature notes into 1 note back to yourself (lets you spend >2 notes).
+    Consolidate {
+        /// Maximum uniform fee willing to pay in SKRV.
+        #[arg(long, default_value = "1.0")]
+        max_fee: String,
     },
 }
 
@@ -129,12 +138,29 @@ struct NodeStatus {
     aocl_root: String,
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 struct OwnedNote {
+    #[zeroize(skip)]
     note: NotePlaintext,
+    #[zeroize(skip)]
     owner_pk: Hash,
     spend_secret: [u8; 32],
     aocl_leaf_index: u64,
+    #[zeroize(skip)]
     commitment: Hash,
+}
+
+/// Exact integer SKRV decimal formatting (zero f64 precision loss near 21M SKRV!).
+fn format_skrv(atomic: u64) -> String {
+    let whole = atomic / ATOMIC_UNITS_PER_SKRV;
+    let frac = atomic % ATOMIC_UNITS_PER_SKRV;
+    format!("{whole}.{frac:08}")
+}
+
+fn random_bool() -> bool {
+    let mut b = [0u8; 1];
+    let _ = getrandom::fill(&mut b);
+    (b[0] & 1) == 1
 }
 
 fn paranoid_argon2_v3() -> anyhow::Result<Argon2<'static>> {
@@ -410,7 +436,8 @@ fn parse_skrv_amount(s: &str) -> anyhow::Result<u64> {
     Ok(total)
 }
 
-/// Write an encrypted wallet file with strict `0600` owner-only permissions on Unix.
+/// Atomically write an encrypted wallet file with strict `0600` owner-only permissions on Unix
+/// (eliminates 0644 -> 0600 TOCTOU permission window and partial-write corruption).
 fn write_wallet_secure(path: &PathBuf, wf: &EncryptedWalletFile, force: bool) -> anyhow::Result<()> {
     if path.exists() && !force {
         anyhow::bail!(
@@ -419,16 +446,32 @@ fn write_wallet_secure(path: &PathBuf, wf: &EncryptedWalletFile, force: bool) ->
         );
     }
     let json = serde_json::to_string_pretty(wf)?;
-    std::fs::write(path, json)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp_path = path.with_extension("dat.tmp");
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let tmp_path = path.with_extension("dat.tmp");
+        std::fs::write(&tmp_path, &json)?;
+        std::fs::rename(&tmp_path, path)?;
     }
     Ok(())
 }
 
-const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 500;
+const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
 
 async fn fetch_consistent_archive(
     client: &reqwest::Client,
@@ -446,7 +489,9 @@ async fn fetch_consistent_archive(
         let mut all_records: Vec<ArchivedStealthRecord> = Vec::new();
         let mut cursor = 0u64;
         while cursor <= status.height {
-            let end = (cursor + ARCHIVAL_SCAN_PAGE_SIZE - 1).min(status.height);
+            let end = cursor
+                .saturating_add(ARCHIVAL_SCAN_PAGE_SIZE - 1)
+                .min(status.height);
             let page: Vec<ArchivedStealthRecord> = client
                 .get(format!("{rpc_base}/archival_outputs?from={cursor}&to={end}"))
                 .send()
@@ -454,11 +499,22 @@ async fn fetch_consistent_archive(
                 .error_for_status()?
                 .json()
                 .await?;
+            let page_len = page.len();
+            let last_h = page.last().map(|r| r.block_height);
             all_records.extend(page);
-            if end == u64::MAX {
+            // If server hit its per-page record cap before `end`, advance cleanly from last returned height
+            let next_cursor = if page_len >= 1_500 {
+                match last_h {
+                    Some(h) if h < end => h.saturating_add(1),
+                    _ => end.saturating_add(1),
+                }
+            } else {
+                end.saturating_add(1)
+            };
+            if end == u64::MAX || next_cursor <= cursor {
                 break;
             }
-            cursor = end + 1;
+            cursor = next_cursor;
         }
 
         all_records.sort_by_key(|r| r.aocl_leaf_index);
@@ -490,14 +546,17 @@ async fn scan_owned_notes(
 ) -> anyhow::Result<(NodeStatus, Vec<OwnedNote>, LocalAoclTree)> {
     let (status, all_records, local_aocl) = fetch_consistent_archive(client, rpc_base).await?;
     let scanner = keys.scanner();
-    let spend_secret = keys.spend_secret_bytes();
+    let mut spend_secret = keys.spend_secret_bytes();
     let mut candidates = Vec::new();
 
     for (idx, rec) in all_records.into_iter().enumerate() {
         if let Ok(Some((note, owner_pk))) = scanner.try_scan_output(&rec.output) {
             if note.amount > 0 {
-                let rr =
-                    NullifierAcc::build_real_removal_record(&rec.output.commitment, &spend_secret);
+                let rr = NullifierAcc::build_real_removal_record(
+                    &rec.output.commitment,
+                    idx as u64,
+                    &spend_secret,
+                );
                 candidates.push((
                     rr.nullifier_commitment.to_hex(),
                     OwnedNote {
@@ -511,10 +570,27 @@ async fn scan_owned_notes(
             }
         }
     }
+    spend_secret.zeroize();
 
+    // Privacy-hardened nullifier check: pad every RPC batch with random decoy nullifiers
+    // and shuffle order to obscure wallet note clustering against remote archival RPCs!
     let mut spent_set: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for chunk in candidates.chunks(4_096) {
-        let nf_list: Vec<String> = chunk.iter().map(|(nf, _)| nf.clone()).collect();
+    for chunk in candidates.chunks(2_048) {
+        let mut nf_list: Vec<String> = chunk.iter().map(|(nf, _)| nf.clone()).collect();
+        let decoy_count = (nf_list.len()).clamp(16, 512);
+        for _ in 0..decoy_count {
+            let mut rnd = [0u8; 32];
+            if getrandom::fill(&mut rnd).is_ok() {
+                nf_list.push(hex::encode(rnd));
+            }
+        }
+        // Shuffle query order using CSPRNG bytes
+        for i in (1..nf_list.len()).rev() {
+            let mut b = [0u8; 8];
+            let _ = getrandom::fill(&mut b);
+            let j = (u64::from_le_bytes(b) as usize) % (i + 1);
+            nf_list.swap(i, j);
+        }
         let spent_hex: Vec<String> = client
             .post(format!("{rpc_base}/check_nullifiers"))
             .json(&serde_json::json!({ "nullifiers": nf_list }))
@@ -556,7 +632,7 @@ async fn main() -> anyhow::Result<()> {
             write_wallet_secure(&cli.wallet, &wf, force)?;
 
             println!(
-                "Encrypted NIST Level 5 wallet created offline (Argon2id 64MiB/t4 + XChaCha20-Poly1305, mode 0600) at {}",
+                "Encrypted NIST Level 5 wallet created offline (Argon2id 128MiB/t4 + Dual-AEAD) at {}",
                 cli.wallet.display()
             );
             println!("24-Word Seed Phrase (STORE SAFELY OFFLINE):\n  {phrase}");
@@ -614,14 +690,8 @@ async fn main() -> anyhow::Result<()> {
             println!("Watch-Only Scan (Cold Storage — Zero Spend Capability)");
             println!("Chain Height:      {}", status.height);
             println!("Incoming Notes:    {}", count);
-            println!(
-                "Incoming Unlocked: {:.8} SKRV",
-                (unlocked as f64) / (ATOMIC_UNITS_PER_SKRV as f64)
-            );
-            println!(
-                "Incoming Locked:   {:.8} SKRV",
-                (locked as f64) / (ATOMIC_UNITS_PER_SKRV as f64)
-            );
+            println!("Incoming Unlocked: {} SKRV", format_skrv(unlocked));
+            println!("Incoming Locked:   {} SKRV", format_skrv(locked));
         }
 
         Commands::Balance => {
@@ -630,33 +700,92 @@ async fn main() -> anyhow::Result<()> {
             let (status, owned, _) = scan_owned_notes(&client, &rpc_base, &keys).await?;
             let mut mature: u64 = 0;
             let mut immature: u64 = 0;
+            let mut mature_amounts: Vec<u64> = Vec::new();
             for n in &owned {
                 if status.height >= n.note.unlock_height {
                     mature = mature.saturating_add(n.note.amount);
+                    mature_amounts.push(n.note.amount);
                 } else {
                     immature = immature.saturating_add(n.note.amount);
                 }
             }
-            println!("Chain Height: {}", status.height);
-            println!("Owned Notes:  {}", owned.len());
-            println!(
-                "Mature:       {:.8} SKRV",
-                (mature as f64) / (ATOMIC_UNITS_PER_SKRV as f64)
-            );
-            println!(
-                "Immature:     {:.8} SKRV",
-                (immature as f64) / (ATOMIC_UNITS_PER_SKRV as f64)
-            );
+            mature_amounts.sort_unstable_by(|a, b| b.cmp(a));
+            let max_single_tx: u64 = mature_amounts.iter().take(2).copied().sum();
+            println!("Chain Height:     {}", status.height);
+            println!("Owned Notes:      {} ({} mature)", owned.len(), mature_amounts.len());
+            println!("Mature Balance:   {} SKRV", format_skrv(mature));
+            println!("Immature Balance: {} SKRV", format_skrv(immature));
+            if mature_amounts.len() > 2 {
+                println!(
+                    "Max 1-Tx Spend:   {} SKRV (run `skrv-cli consolidate` to merge notes)",
+                    format_skrv(max_single_tx)
+                );
+            }
         }
 
-        Commands::Send { ref to, ref amount } => {
+        Commands::Consolidate { ref max_fee } => {
+            let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
+            let max_fee_atomic = parse_skrv_amount(max_fee)?;
+            let (client, rpc_base) = build_rpc_client(&cli)?;
+            let (status, owned, local_aocl) = scan_owned_notes(&client, &rpc_base, &keys).await?;
+            let fee = status.uniform_fee;
+            if fee > max_fee_atomic {
+                anyhow::bail!(
+                    "node uniform fee ({} SKRV) exceeds --max-fee ({} SKRV)",
+                    format_skrv(fee),
+                    format_skrv(max_fee_atomic)
+                );
+            }
+            let mut mature_notes: Vec<&OwnedNote> = owned
+                .iter()
+                .filter(|n| status.height >= n.note.unlock_height)
+                .collect();
+            mature_notes.sort_by(|a, b| b.note.amount.cmp(&a.note.amount));
+            if mature_notes.len() < 2 {
+                anyhow::bail!("need at least 2 mature notes to consolidate");
+            }
+            let chosen = vec![mature_notes[0], mature_notes[1]];
+            let in_sum = chosen[0].note.amount.saturating_add(chosen[1].note.amount);
+            if in_sum <= fee {
+                anyhow::bail!("combined note value does not cover fee ({} SKRV)", format_skrv(fee));
+            }
+            let merged = in_sum - fee;
+            let my_addr = keys.public_address();
+            broadcast_2in_2out_tx(
+                &client,
+                &rpc_base,
+                &status,
+                &local_aocl,
+                &chosen,
+                &my_addr,
+                &my_addr,
+                merged,
+                0,
+                fee,
+            )
+            .await?;
+        }
+
+        Commands::Send {
+            ref to,
+            ref amount,
+            ref max_fee,
+        } => {
             let (_, keys) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let recipient = StealthAddress::decode(to)?;
             let send_atomic = parse_skrv_amount(amount)?;
+            let max_fee_atomic = parse_skrv_amount(max_fee)?;
             let (client, rpc_base) = build_rpc_client(&cli)?;
 
             let (status, owned, local_aocl) = scan_owned_notes(&client, &rpc_base, &keys).await?;
             let fee = status.uniform_fee;
+            if fee > max_fee_atomic {
+                anyhow::bail!(
+                    "node uniform fee ({} SKRV) exceeds --max-fee ({} SKRV); pass a higher --max-fee if intentional",
+                    format_skrv(fee),
+                    format_skrv(max_fee_atomic)
+                );
+            }
             let required = send_atomic.saturating_add(fee);
 
             // Largest-first coin selection ensures dust notes never block spending larger mature notes.
@@ -668,7 +797,7 @@ async fn main() -> anyhow::Result<()> {
 
             let mut chosen: Vec<&OwnedNote> = Vec::new();
             let mut in_sum = 0u64;
-            for n in mature_notes {
+            for n in &mature_notes {
                 chosen.push(n);
                 in_sum = in_sum.saturating_add(n.note.amount);
                 if in_sum >= required || chosen.len() == 2 {
@@ -676,117 +805,181 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             if in_sum < required {
+                let total_mature: u64 = mature_notes.iter().map(|n| n.note.amount).sum();
+                if total_mature >= required {
+                    anyhow::bail!(
+                        "insufficient funds in top 2 notes (have {} SKRV in 2 notes, {} SKRV total mature; run `skrv-cli consolidate` first)",
+                        format_skrv(in_sum),
+                        format_skrv(total_mature)
+                    );
+                }
                 anyhow::bail!(
-                    "insufficient mature funds: need {required} atomic units (incl. {fee} fee), have {in_sum}"
+                    "insufficient mature funds: need {} SKRV (incl. {} SKRV fee), have {} SKRV",
+                    format_skrv(required),
+                    format_skrv(fee),
+                    format_skrv(in_sum)
                 );
             }
 
             let change = in_sum - required;
-            let unlock_h = status.height + TRANSFER_MATURITY;
             let my_addr = keys.public_address();
-
-            let (out0, note0, pk0) = recipient.create_stealth_output(send_atomic, unlock_h)?;
-            let (out1, note1, pk1) = my_addr.create_stealth_output(change, unlock_h)?;
-            let outputs_payload_hash =
-                Transaction::compute_outputs_payload_hash(&[out0.clone(), out1.clone()]);
-
-            let mut merkle_store = MerkleStore::default();
-            let mut make_input = |opt: Option<&&OwnedNote>| -> anyhow::Result<(TxInputData, NoteWitness)> {
-                match opt {
-                    Some(n) => {
-                        local_aocl
-                            .add_leaf_path_to_store(n.aocl_leaf_index, &mut merkle_store)
-                            .ok_or_else(|| {
-                                anyhow::anyhow!("missing local Merkle path for leaf {}", n.aocl_leaf_index)
-                            })?;
-                        let rr = NullifierAcc::build_real_removal_record(&n.commitment, &n.spend_secret);
-                        Ok((
-                            TxInputData { removal_record: rr },
-                            NoteWitness {
-                                is_dummy: false,
-                                amount: n.note.amount,
-                                unlock_height: n.note.unlock_height,
-                                randomness: n.note.randomness,
-                                owner_pk: n.owner_pk,
-                                spend_secret: n.spend_secret,
-                                one_time_salt: n.note.one_time_salt,
-                                aocl_leaf_index: n.aocl_leaf_index,
-                            },
-                        ))
-                    }
-                    None => {
-                        let (rr, dummy_rand) = NullifierAcc::build_dummy_removal_record();
-                        Ok((
-                            TxInputData { removal_record: rr },
-                            NoteWitness::dummy_with_randomness(dummy_rand),
-                        ))
-                    }
-                }
-            };
-
-            let (tx_in0, w_in0) = make_input(chosen.first())?;
-            let (tx_in1, w_in1) = make_input(chosen.get(1))?;
-
-            let anchor_root = Hash::from_hex(&status.aocl_root)?;
-            let pub_inputs = TxPublicInputs {
-                anchor_root,
-                anchor_height: status.height,
-                nullifier_commitments: [
-                    tx_in0.removal_record.nullifier_commitment,
-                    tx_in1.removal_record.nullifier_commitment,
-                ],
-                output_commitments: [out0.commitment, out1.commitment],
-                outputs_payload_hash,
+            broadcast_2in_2out_tx(
+                &client,
+                &rpc_base,
+                &status,
+                &local_aocl,
+                &chosen,
+                &recipient,
+                &my_addr,
+                send_atomic,
+                change,
                 fee,
-            };
-
-            let witness = TxWitness {
-                inputs: [w_in0, w_in1],
-                outputs: [
-                    NoteWitness {
-                        is_dummy: false,
-                        amount: note0.amount,
-                        unlock_height: note0.unlock_height,
-                        randomness: note0.randomness,
-                        owner_pk: pk0,
-                        spend_secret: [0u8; 32],
-                        one_time_salt: note0.one_time_salt,
-                        aocl_leaf_index: 0,
-                    },
-                    NoteWitness {
-                        is_dummy: false,
-                        amount: note1.amount,
-                        unlock_height: note1.unlock_height,
-                        randomness: note1.randomness,
-                        owner_pk: pk1,
-                        spend_secret: [0u8; 32],
-                        one_time_salt: note1.one_time_salt,
-                        aocl_leaf_index: 0,
-                    },
-                ],
-                fee,
-            };
-
-            let proof = StarkProver::prove(&pub_inputs, &witness, merkle_store)?;
-            let tx = Transaction {
-                version: 1,
-                anchor_root,
-                anchor_height: status.height,
-                inputs: [tx_in0, tx_in1],
-                outputs: [out0, out1],
-                fee,
-                stark_proof: proof.to_bytes()?,
-            };
-
-            let resp = client
-                .post(format!("{rpc_base}/submit_tx"))
-                .json(&tx)
-                .send()
-                .await?;
-            println!("Broadcast result ({}): {}", resp.status(), resp.text().await?);
+            )
+            .await?;
         }
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn broadcast_2in_2out_tx(
+    client: &reqwest::Client,
+    rpc_base: &str,
+    status: &NodeStatus,
+    local_aocl: &LocalAoclTree,
+    chosen: &[&OwnedNote],
+    primary_recipient: &StealthAddress,
+    change_addr: &StealthAddress,
+    primary_amount: u64,
+    change_amount: u64,
+    fee: u64,
+) -> anyhow::Result<()> {
+    let unlock_h = status.height.saturating_add(MIN_OUTPUT_UNLOCK_OFFSET);
+
+    let (o_primary, n_primary, pk_primary) =
+        primary_recipient.create_stealth_output(primary_amount, unlock_h)?;
+    let (o_change, n_change, pk_change) =
+        change_addr.create_stealth_output(change_amount, unlock_h)?;
+
+    // Randomize output slot order (50/50) so recipients cannot identify which output is change!
+    let ((out0, note0, pk0), (out1, note1, pk1)) = if random_bool() {
+        ((o_primary, n_primary, pk_primary), (o_change, n_change, pk_change))
+    } else {
+        ((o_change, n_change, pk_change), (o_primary, n_primary, pk_primary))
+    };
+    let outputs_payload_hash =
+        Transaction::compute_outputs_payload_hash(&[out0.clone(), out1.clone()]);
+
+    let mut merkle_store = MerkleStore::default();
+    let mut make_input = |opt: Option<&&OwnedNote>| -> anyhow::Result<(TxInputData, NoteWitness)> {
+        match opt {
+            Some(n) => {
+                local_aocl
+                    .add_leaf_path_to_store(n.aocl_leaf_index, &mut merkle_store)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("missing local Merkle path for leaf {}", n.aocl_leaf_index)
+                    })?;
+                let rr = NullifierAcc::build_real_removal_record(
+                    &n.commitment,
+                    n.aocl_leaf_index,
+                    &n.spend_secret,
+                );
+                Ok((
+                    TxInputData { removal_record: rr },
+                    NoteWitness {
+                        is_dummy: false,
+                        amount: n.note.amount,
+                        unlock_height: n.note.unlock_height,
+                        randomness: n.note.randomness,
+                        owner_pk: n.owner_pk,
+                        spend_secret: n.spend_secret,
+                        one_time_salt: n.note.one_time_salt,
+                        aocl_leaf_index: n.aocl_leaf_index,
+                    },
+                ))
+            }
+            None => {
+                let (rr, dummy_rand) = NullifierAcc::build_dummy_removal_record()?;
+                Ok((
+                    TxInputData { removal_record: rr },
+                    NoteWitness::dummy_with_randomness(dummy_rand),
+                ))
+            }
+        }
+    };
+
+    let (i0, w0) = make_input(chosen.first())?;
+    let (i1, w1) = make_input(chosen.get(1))?;
+    // Randomize input slot order (50/50) so dummy vs real slot position is never deterministic!
+    let ((tx_in0, w_in0), (tx_in1, w_in1)) = if random_bool() {
+        ((i0, w0), (i1, w1))
+    } else {
+        ((i1, w1), (i0, w0))
+    };
+
+    let anchor_root = Hash::from_hex(&status.aocl_root)?;
+    let pub_inputs = TxPublicInputs {
+        anchor_root,
+        anchor_height: status.height,
+        nullifier_commitments: [
+            tx_in0.removal_record.nullifier_commitment,
+            tx_in1.removal_record.nullifier_commitment,
+        ],
+        output_commitments: [out0.commitment, out1.commitment],
+        outputs_payload_hash,
+        fee,
+    };
+
+    let witness = TxWitness {
+        inputs: [w_in0, w_in1],
+        outputs: [
+            NoteWitness {
+                is_dummy: false,
+                amount: note0.amount,
+                unlock_height: note0.unlock_height,
+                randomness: note0.randomness,
+                owner_pk: pk0,
+                spend_secret: [0u8; 32],
+                one_time_salt: note0.one_time_salt,
+                aocl_leaf_index: 0,
+            },
+            NoteWitness {
+                is_dummy: false,
+                amount: note1.amount,
+                unlock_height: note1.unlock_height,
+                randomness: note1.randomness,
+                owner_pk: pk1,
+                spend_secret: [0u8; 32],
+                one_time_salt: note1.one_time_salt,
+                aocl_leaf_index: 0,
+            },
+        ],
+        fee,
+    };
+
+    let proof = StarkProver::prove(&pub_inputs, &witness, merkle_store)?;
+    let tx = Transaction {
+        version: 1,
+        anchor_root,
+        anchor_height: status.height,
+        inputs: [tx_in0, tx_in1],
+        outputs: [out0, out1],
+        fee,
+        stark_proof: proof.to_bytes()?,
+    };
+
+    let resp = client
+        .post(format!("{rpc_base}/submit_tx"))
+        .json(&tx)
+        .send()
+        .await?;
+    let status_code = resp.status();
+    let body = resp.text().await?;
+    if !status_code.is_success() {
+        anyhow::bail!("transaction rejected ({status_code}): {body}");
+    }
+    println!("Broadcast accepted ({status_code}): {body}");
     Ok(())
 }
 

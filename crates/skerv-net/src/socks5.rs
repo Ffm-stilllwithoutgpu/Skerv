@@ -12,7 +12,7 @@ use tokio::net::TcpListener;
 use tokio_socks::tcp::Socks5Stream;
 use tracing::{debug, warn};
 
-/// Extract `(host, port)` from a TCP-based `Multiaddr` (supports IPv4, IPv6, DNS, `.onion`).
+/// Extract `(host, port)` from a TCP-based `Multiaddr` (supports IPv4, IPv6, DNS, `.onion`, `/onion3/`).
 pub fn extract_tcp_target(addr: &Multiaddr) -> Option<(String, u16)> {
     let mut host: Option<String> = None;
     let mut port: Option<u16> = None;
@@ -24,6 +24,17 @@ pub fn extract_tcp_target(addr: &Multiaddr) -> Option<(String, u16)> {
             Protocol::Dns(name) | Protocol::Dns4(name) | Protocol::Dns6(name) => {
                 host = Some(name.into_owned())
             }
+            Protocol::Onion3(_) => {
+                let s = proto.to_string();
+                if let Some(rest) = s.strip_prefix("/onion3/") {
+                    if let Some((b32, p_str)) = rest.split_once(':') {
+                        if let Ok(p) = p_str.parse::<u16>() {
+                            host = Some(format!("{b32}.onion"));
+                            port = Some(p);
+                        }
+                    }
+                }
+            }
             Protocol::Tcp(p) => port = Some(p),
             _ => {}
         }
@@ -32,18 +43,27 @@ pub fn extract_tcp_target(addr: &Multiaddr) -> Option<(String, u16)> {
     Some((host?, port?))
 }
 
-/// Open a real SOCKS5 tunnel through `proxy_addr` to `(target_host, target_port)`
-/// and return a local loopback `Multiaddr` (`/ip4/127.0.0.1/tcp/<ephemeral>`)
+/// Open a real SOCKS5 tunnel through `proxy_addr` to `(target_host, target_port)` with a strict
+/// 15-second connect timeout and return a local loopback `Multiaddr` (`/ip4/127.0.0.1/tcp/<ephemeral>`)
 /// that `libp2p` can dial immediately over TCP + Noise + Yamux.
 pub async fn open_socks5_bridge(
     proxy_addr: String,
     target_host: String,
     target_port: u16,
 ) -> std::io::Result<Multiaddr> {
-    // Establish the upstream SOCKS5 stream first (forces remote DNS resolution for .onion!).
-    let mut upstream = Socks5Stream::connect(proxy_addr.as_str(), (target_host.as_str(), target_port))
-        .await
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string()))?;
+    // Enforce strict 15-second timeout so a dead .onion or hung proxy can NEVER stall the swarm!
+    let mut upstream = tokio::time::timeout(
+        Duration::from_secs(15),
+        Socks5Stream::connect(proxy_addr.as_str(), (target_host.as_str(), target_port)),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("SOCKS5 connect timed out for {target_host}:{target_port}"),
+        )
+    })?
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionRefused, e.to_string()))?;
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let local_port = listener.local_addr()?.port();

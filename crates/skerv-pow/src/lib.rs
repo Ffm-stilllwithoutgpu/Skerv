@@ -10,7 +10,11 @@
 
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use skerv_core::{BlockHeader, Hash, Network, RANDOMX_EPOCH_BLOCKS, RANDOMX_EPOCH_LAG};
-use std::sync::{Arc, RwLock};
+use std::cell::RefCell;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, RwLock,
+};
 
 /// Compute the seed block height for a given block height:
 /// - Epoch switches every 2,048 blocks with a 64-block lag.
@@ -42,6 +46,7 @@ struct EpochState {
     flags: RandomXFlag,
     cache: Option<RandomXCache>,
     dataset: Option<RandomXDataset>,
+    last_used: AtomicU64,
 }
 
 // SAFETY: Upstream RandomX C++ guarantees that an initialized `randomx_cache` and
@@ -59,21 +64,30 @@ pub struct RandomXWorker {
 impl RandomXWorker {
     pub fn hash_header(&self, header: &BlockHeader) -> Hash {
         let preimage = header.pow_preimage();
-        let digest = self
-            .vm
-            .calculate_hash(&preimage)
-            .expect("RandomX hash calculation failed");
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&digest[..32]);
-        Hash(arr)
+        match self.vm.calculate_hash(&preimage) {
+            Ok(digest) if digest.len() >= 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&digest[..32]);
+                Hash(arr)
+            }
+            _ => Hash([0xFF; 32]),
+        }
     }
 }
 
-/// Thread-safe upstream C++ RandomX PoW engine with anti-thrashing 2-epoch LRU caching.
+thread_local! {
+    /// Thread-local pooled verification VM to avoid per-hash JIT recompilation DoS.
+    static TLS_VERIFY_VM: RefCell<Option<(Hash, PowMode, RandomXWorker)>> = const { RefCell::new(None) };
+}
+
+/// Thread-safe upstream C++ RandomX PoW engine with true 2-epoch LRU caching,
+/// lock-free hot reads, and pooled per-thread verification VMs.
 pub struct RandomXEngine {
     mode: PowMode,
     max_cached_epochs: usize,
-    /// Most-recently-used epoch states (index 0 is hottest).
+    use_clock: AtomicU64,
+    /// Serializes cold epoch builds without blocking concurrent hot-epoch readers.
+    build_lock: Mutex<()>,
     epochs: RwLock<Vec<Arc<EpochState>>>,
 }
 
@@ -86,43 +100,61 @@ impl RandomXEngine {
         Self {
             mode,
             max_cached_epochs,
+            use_clock: AtomicU64::new(1),
+            build_lock: Mutex::new(()),
             epochs: RwLock::new(Vec::with_capacity(max_cached_epochs)),
         }
     }
 
-    /// Retrieve or initialize the `EpochState` for `seed_key` using a 2-epoch LRU cache.
-    fn get_or_init_epoch(&self, seed_key: Hash) -> Arc<EpochState> {
-        // Fast read-lock path
+    fn next_tick(&self) -> u64 {
+        self.use_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Retrieve or initialize the `EpochState` for `seed_key` using true LRU eviction.
+    /// Cold ~256 MiB cache builds run outside the global `epochs` write lock so active-epoch
+    /// readers never stall!
+    fn try_get_or_init_epoch(&self, seed_key: Hash) -> Result<Arc<EpochState>, String> {
+        // 1. Lock-free fast path (updates atomic LRU timestamp on hit)
         {
             let guard = self.epochs.read().unwrap_or_else(|e| e.into_inner());
             if let Some(ep) = guard.iter().find(|e| e.seed_key == seed_key) {
-                return Arc::clone(ep);
+                ep.last_used.store(self.next_tick(), Ordering::Relaxed);
+                return Ok(Arc::clone(ep));
             }
         }
 
-        // Build outside write lock? Better to serialize builds under write lock so concurrent
-        // peers don't allocate duplicate 256 MiB caches simultaneously.
-        let mut guard = self.epochs.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = guard.iter().position(|e| e.seed_key == seed_key) {
-            if pos > 0 {
-                guard.swap(0, pos);
+        // 2. Serialize cold builds under `build_lock` while keeping `epochs` readable
+        let _build_guard = self.build_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let guard = self.epochs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ep) = guard.iter().find(|e| e.seed_key == seed_key) {
+                ep.last_used.store(self.next_tick(), Ordering::Relaxed);
+                return Ok(Arc::clone(ep));
             }
-            return Arc::clone(&guard[0]);
         }
 
-        let mut flags = RandomXFlag::get_recommended_flags();
+        // Prefer FLAG_SECURE on W^X-enforced kernels; fallback gracefully if unsupported
+        let mut flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_SECURE;
         if self.mode == PowMode::Fast {
             flags |= RandomXFlag::FLAG_FULL_MEM;
         }
-
-        let cache = RandomXCache::new(flags, seed_key.as_bytes())
-            .expect("failed to allocate RandomX cache");
+        let cache = match RandomXCache::new(flags, seed_key.as_bytes()) {
+            Ok(c) => c,
+            Err(_) => {
+                flags = RandomXFlag::get_recommended_flags();
+                if self.mode == PowMode::Fast {
+                    flags |= RandomXFlag::FLAG_FULL_MEM;
+                }
+                RandomXCache::new(flags, seed_key.as_bytes())
+                    .map_err(|e| format!("failed to allocate RandomX cache: {e}"))?
+            }
+        };
 
         let (cache_opt, dataset_opt) = match self.mode {
             PowMode::Light => (Some(cache), None),
             PowMode::Fast => {
                 let dataset = RandomXDataset::new(flags, cache, 0)
-                    .expect("failed to allocate 2.1 GiB RandomX fast dataset");
+                    .map_err(|e| format!("failed to allocate RandomX fast dataset: {e}"))?;
                 (None, Some(dataset))
             }
         };
@@ -132,34 +164,66 @@ impl RandomXEngine {
             flags,
             cache: cache_opt,
             dataset: dataset_opt,
+            last_used: AtomicU64::new(self.next_tick()),
         });
-        guard.insert(0, Arc::clone(&ep));
-        if guard.len() > self.max_cached_epochs {
-            guard.truncate(self.max_cached_epochs);
+
+        let mut guard = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.max_cached_epochs {
+            if let Some((evict_idx, _)) = guard
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
+            {
+                guard.remove(evict_idx);
+            }
         }
-        ep
+        guard.push(Arc::clone(&ep));
+        Ok(ep)
     }
 
     /// Ensure `seed_key` is warm in the LRU cache.
     pub fn ensure_seed(&self, seed_key: Hash) {
-        let _ = self.get_or_init_epoch(seed_key);
+        let _ = self.try_get_or_init_epoch(seed_key);
+    }
+
+    /// Spawn a dedicated thread-local `RandomXWorker` bound to `seed_key`'s cache/dataset.
+    pub fn try_create_worker(&self, seed_key: Hash) -> Result<RandomXWorker, String> {
+        let ep = self.try_get_or_init_epoch(seed_key)?;
+        let vm = RandomXVM::new(ep.flags, ep.cache.clone(), ep.dataset.clone())
+            .map_err(|e| format!("failed to initialize RandomX VM: {e}"))?;
+        Ok(RandomXWorker {
+            vm,
+            _epoch_keepalive: ep,
+        })
     }
 
     /// Spawn a dedicated thread-local `RandomXWorker` bound to `seed_key`'s cache/dataset.
     pub fn create_worker(&self, seed_key: Hash) -> RandomXWorker {
-        let ep = self.get_or_init_epoch(seed_key);
-        let vm = RandomXVM::new(ep.flags, ep.cache.clone(), ep.dataset.clone())
-            .expect("failed to initialize RandomX VM");
-        RandomXWorker {
-            vm,
-            _epoch_keepalive: ep,
-        }
+        self.try_create_worker(seed_key)
+            .expect("failed to initialize RandomX worker")
     }
 
-    /// Compute the 32-byte RandomX PoW hash for a block header under `seed_key`.
+    /// Compute the 32-byte RandomX PoW hash for a block header using a pooled per-thread VM.
     pub fn hash_header(&self, header: &BlockHeader, seed_key: Hash) -> Hash {
-        let worker = self.create_worker(seed_key);
-        worker.hash_header(header)
+        let mode = self.mode;
+        TLS_VERIFY_VM.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_init = match slot.as_ref() {
+                Some((k, m, _)) => *k != seed_key || *m != mode,
+                None => true,
+            };
+            if needs_init {
+                match self.try_create_worker(seed_key) {
+                    Ok(w) => *slot = Some((seed_key, mode, w)),
+                    Err(_) => return Hash([0xFF; 32]),
+                }
+            }
+            if let Some((_, _, ref w)) = *slot {
+                w.hash_header(header)
+            } else {
+                Hash([0xFF; 32])
+            }
+        })
     }
 
     /// Check if `header` satisfies its own `target` under `seed_key`.

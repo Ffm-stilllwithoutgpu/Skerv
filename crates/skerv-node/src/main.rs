@@ -29,9 +29,8 @@ use skerv_core::{
     validate_timestamp, AsertAnchor, Block, BlockHeader, CoinbaseTx, FeeRingBuffer, Hash, Network,
     NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH, DEFAULT_P2P_PORT,
     DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA,
-    MAX_FUTURE_BLOCK_TIME_SECS, MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH,
-    MAX_STARK_PROOF_SIZE, MAX_WIRE_MESSAGE_SIZE, MIN_TARGET, MTP_WINDOW, TESTNET_P2P_PORT,
-    TESTNET_RPC_PORT,
+    MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE,
+    MIN_TARGET, MTP_WINDOW, PRUNED_RETAIN_BLOCKS, TESTNET_P2P_PORT, TESTNET_RPC_PORT,
 };
 use skerv_crypto::{
     hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
@@ -53,6 +52,14 @@ use tracing::{error, info, warn};
 
 const MAX_SYNC_HEADERS: u32 = 256;
 const MAX_SYNC_BLOCKS_BATCH: usize = 32;
+/// Hard byte budget for a single `SyncResponse::Blocks` batch (~4.5 MiB raw, always >= 1 block).
+const MAX_SYNC_BLOCKS_BYTES: usize = 4_500_000;
+/// Hard byte cap for mempool memory (64 MiB anti-OOM cap).
+const MAX_MEMPOOL_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum archival output records returned per RPC page (anti-OOM cap).
+const MAX_RPC_ARCHIVAL_RECORDS: usize = 2_000;
+/// Hard JSON body cap for RPC (24 MiB — supports a full 4 MiB block in JSON ~15 MiB).
+const MAX_RPC_BODY_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliNetwork {
@@ -135,11 +142,14 @@ struct ChainState {
     store: ChainStore,
     pow: RandomXEngine,
     tip_header: BlockHeader,
+    tip_block_size: usize,
     mutator_set: MutatorSet,
     fee_ring: FeeRingBuffer,
     asert_anchor: AsertAnchor,
     max_reorg_depth: u64,
     mempool: HashMap<Hash, Transaction>,
+    mempool_nullifiers: HashSet<Hash>,
+    mempool_bytes: usize,
 }
 
 impl ChainState {
@@ -152,34 +162,56 @@ impl ChainState {
         std::fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("chain.redb");
         let store = ChainStore::open(&db_path, mode)?;
-        // `skrvd` always verifies in Light mode (2-epoch LRU cache, ~256-512 MiB RAM, ~15ms/block)
-        // so running `skrvd` alongside `skrv-miner` never double-allocates 4.2 GiB of RAM!
         let pow = RandomXEngine::new(PowMode::Light);
 
+        // Clamp max_reorg_depth strictly to [1, PRUNED_RETAIN_BLOCKS] so reorg never crosses pruned nullifiers!
+        let effective_max_reorg = if max_reorg_depth == 0 {
+            PRUNED_RETAIN_BLOCKS
+        } else {
+            max_reorg_depth.min(PRUNED_RETAIN_BLOCKS)
+        };
+
         let genesis = genesis_block(network);
+        let genesis_hash = genesis.header.hash();
         let asert_anchor = AsertAnchor {
             height: 0,
             parent_timestamp: genesis.header.timestamp - skerv_core::TARGET_BLOCK_TIME_SECS,
             target: genesis.header.target,
         };
 
-        let (tip_header, mutator_set, fee_ring) = match store.get_tip_height()? {
+        let (tip_header, tip_block_size, mutator_set, fee_ring) = match store.get_tip_height()? {
             None => {
                 let ms = MutatorSet::new();
                 let ring = FeeRingBuffer::new();
+                let sz = genesis.serialized_size();
                 store.put_block(&genesis, &[], &ms, &ring)?;
-                (genesis.header, ms, ring)
+                (genesis.header, sz, ms, ring)
             }
             Some(tip_h) => {
+                // Strictly verify stored DB matches this network's Genesis block (prevent mainnet/testnet DB mixup!)
+                let stored_gen = store.get_hash_by_height(0)?;
+                if stored_gen != Some(genesis_hash) {
+                    anyhow::bail!(
+                        "database genesis mismatch for {network:?}: expected {genesis_hash}, found {stored_gen:?} (delete stale data_dir or switch --network)"
+                    );
+                }
                 let hash = store
                     .get_hash_by_height(tip_h)?
                     .ok_or_else(|| anyhow::anyhow!("missing tip hash at height {tip_h}"))?;
                 let hdr = store
                     .get_header(&hash)?
                     .ok_or_else(|| anyhow::anyhow!("missing tip header at height {tip_h}"))?;
-                let ms = store.get_mutator_set()?.unwrap_or_else(MutatorSet::new);
-                let ring = store.get_fee_ring()?.unwrap_or_else(FeeRingBuffer::new);
-                (hdr, ms, ring)
+                let sz = store
+                    .get_block(&hash)?
+                    .map(|b| b.serialized_size())
+                    .unwrap_or(0);
+                let ms = store
+                    .get_mutator_set()?
+                    .ok_or_else(|| anyhow::anyhow!("corrupted DB: missing mutator_set metadata"))?;
+                let ring = store
+                    .get_fee_ring()?
+                    .ok_or_else(|| anyhow::anyhow!("corrupted DB: missing fee_ring metadata"))?;
+                (hdr, sz, ms, ring)
             }
         };
 
@@ -188,11 +220,14 @@ impl ChainState {
             store,
             pow,
             tip_header,
+            tip_block_size,
             mutator_set,
             fee_ring,
             asert_anchor,
-            max_reorg_depth,
+            max_reorg_depth: effective_max_reorg,
             mempool: HashMap::new(),
+            mempool_nullifiers: HashSet::new(),
+            mempool_bytes: 0,
         })
     }
 
@@ -218,10 +253,11 @@ impl ChainState {
 
     fn headers_after_locator(&self, locator: &[Hash], max_headers: u32) -> Vec<BlockHeader> {
         let mut start_height = 1u64;
-        for hash in locator {
+        // Cap locator scan to 64 hashes (anti-DoS against bogus locator floods)
+        for hash in locator.iter().take(64) {
             if let Ok(Some(hdr)) = self.store.get_header(hash) {
                 if self.store.get_hash_by_height(hdr.height).ok().flatten() == Some(*hash) {
-                    start_height = hdr.height + 1;
+                    start_height = hdr.height.saturating_add(1);
                     break;
                 }
             }
@@ -295,18 +331,47 @@ impl ChainState {
         derive_seed_key(self.network, &seed_hash)
     }
 
-    fn next_uniform_fee(&self) -> u64 {
-        let prev_size = self
-            .store
-            .get_block(&self.tip_header.hash())
-            .ok()
-            .flatten()
-            .map(|b| b.serialized_size())
-            .unwrap_or(0);
-        compute_next_uniform_fee(self.tip_header.uniform_fee, prev_size)
+    /// Collect up to `count` recent timestamps walking back from an arbitrary header hash
+    /// (works for both canonical and side-chain branches).
+    fn recent_timestamps_from_hash(&self, start_hash: &Hash, count: usize) -> Vec<i64> {
+        let mut ts_rev = Vec::with_capacity(count);
+        let mut cur = *start_hash;
+        for _ in 0..count {
+            let Ok(Some(hdr)) = self.store.get_header(&cur) else {
+                break;
+            };
+            ts_rev.push(hdr.timestamp);
+            if hdr.height == 0 {
+                break;
+            }
+            cur = hdr.prev_hash;
+        }
+        ts_rev.reverse();
+        ts_rev
     }
 
-    /// Evict mempool transactions whose anchor expired from the 64-block window or whose
+    fn next_uniform_fee(&self) -> u64 {
+        compute_next_uniform_fee(self.tip_header.uniform_fee, self.tip_block_size)
+    }
+
+    fn eligible_mempool_count(&self) -> usize {
+        let req_fee = self.next_uniform_fee();
+        self.mempool.values().filter(|tx| tx.fee == req_fee).count()
+    }
+
+    fn rebuild_mempool_index(&mut self) {
+        self.mempool_nullifiers.clear();
+        self.mempool_bytes = 0;
+        for tx in self.mempool.values() {
+            self.mempool_bytes = self.mempool_bytes.saturating_add(tx.serialized_size());
+            for inp in &tx.inputs {
+                self.mempool_nullifiers
+                    .insert(inp.removal_record.nullifier_commitment);
+            }
+        }
+    }
+
+    /// Evict mempool transactions whose anchor expired from the anchor window or whose
     /// nullifiers have already been spent on the canonical chain (prevents mempool exhaustion DoS).
     fn prune_mempool(&mut self) {
         self.mempool.retain(|_, tx| {
@@ -328,6 +393,7 @@ impl ChainState {
             }
             true
         });
+        self.rebuild_mempool_index();
     }
 
     /// Strict constant-shape transaction validation (anti-bloat, ML-KEM-1024 ciphertext shape,
@@ -417,32 +483,47 @@ impl ChainState {
     }
 
     /// Validate and insert `tx` into the mempool.
-    /// Returns `(txid, true)` if newly admitted, or `(txid, false)` if already present
-    /// (preventing infinite Dandelion++ stem forwarding loops).
-    fn add_to_mempool(&mut self, tx: Transaction) -> Result<(Hash, bool), String> {
+    /// Returns `Ok((txid, true))` if newly admitted, `Ok((txid, false))` if already known.
+    /// Returns `Err((reason, should_penalize))` separating cryptographic/consensus invalidity
+    /// from benign state races (already-spent nullifier, mempool conflict, expired anchor, full pool).
+    fn add_to_mempool(&mut self, tx: Transaction) -> Result<(Hash, bool), (String, bool)> {
         let txid = tx.txid();
         if self.mempool.contains_key(&txid) {
             return Ok((txid, false));
         }
-        if self.mempool.len() >= MAX_MEMPOOL_TXS {
+
+        // Validate incoming tx BEFORE touching existing mempool entries!
+        if let Err(e) = Self::validate_tx_against(&self.mutator_set, &tx, None, |nf| {
+            self.mempool_nullifiers.contains(nf) || self.store.is_nullifier_spent(nf).unwrap_or(true)
+        }) {
+            let is_benign = e.contains("double-spend")
+                || e.contains("outside the anchor window")
+                || e.contains("anchor root");
+            return Err((e, !is_benign));
+        }
+
+        let tx_bytes = tx.serialized_size();
+        if self.mempool.len() >= MAX_MEMPOOL_TXS || self.mempool_bytes + tx_bytes > MAX_MEMPOOL_BYTES {
             self.prune_mempool();
-            if self.mempool.len() >= MAX_MEMPOOL_TXS {
+            if self.mempool.len() >= MAX_MEMPOOL_TXS
+                || self.mempool_bytes + tx_bytes > MAX_MEMPOOL_BYTES
+            {
                 let next_fee = self.next_uniform_fee();
                 self.mempool.retain(|_, existing| existing.fee == next_fee);
+                self.rebuild_mempool_index();
             }
-            if self.mempool.len() >= MAX_MEMPOOL_TXS {
-                return Err("mempool is full".into());
+            if self.mempool.len() >= MAX_MEMPOOL_TXS
+                || self.mempool_bytes + tx_bytes > MAX_MEMPOOL_BYTES
+            {
+                return Err(("mempool is full".into(), false));
             }
         }
-        // Reject transactions conflicting with an already-queued mempool nullifier
-        let mempool_nfs: HashSet<Hash> = self
-            .mempool
-            .values()
-            .flat_map(|t| t.inputs.iter().map(|i| i.removal_record.nullifier_commitment))
-            .collect();
-        Self::validate_tx_against(&self.mutator_set, &tx, None, |nf| {
-            mempool_nfs.contains(nf) || self.store.is_nullifier_spent(nf).unwrap_or(true)
-        })?;
+
+        for inp in &tx.inputs {
+            self.mempool_nullifiers
+                .insert(inp.removal_record.nullifier_commitment);
+        }
+        self.mempool_bytes = self.mempool_bytes.saturating_add(tx_bytes);
         self.mempool.insert(txid, tx);
         Ok((txid, true))
     }
@@ -478,10 +559,24 @@ impl ChainState {
             if running_size + sz > MAX_BLOCK_SIZE {
                 continue;
             }
-            let valid = Self::validate_tx_against(&self.mutator_set, tx, Some(uniform_fee), |nf| {
-                block_spent_nfs.contains(nf) || self.store.is_nullifier_spent(nf).unwrap_or(true)
-            });
-            if valid.is_err() {
+            if !self
+                .mutator_set
+                .anchor_window
+                .contains(tx.anchor_height, &tx.anchor_root)
+            {
+                continue;
+            }
+            // Txs in mempool already passed STARK verification on admission; check nullifiers only!
+            let mut conflict = false;
+            for inp in &tx.inputs {
+                let nf = &inp.removal_record.nullifier_commitment;
+                if block_spent_nfs.contains(nf) || self.store.is_nullifier_spent(nf).unwrap_or(true)
+                {
+                    conflict = true;
+                    break;
+                }
+            }
+            if conflict {
                 continue;
             }
             let mut tx_ok = true;
@@ -738,24 +833,12 @@ impl ChainState {
     fn ingest_block(&mut self, block: Block) -> Result<ApplyOutcome, String> {
         let block_hash = block.header.hash();
 
-        if self
-            .store
-            .get_hash_by_height(block.header.height)
-            .ok()
-            .flatten()
-            == Some(block_hash)
-        {
+        if self.store.get_block(&block_hash).ok().flatten().is_some() {
             return Ok(ApplyOutcome::AlreadyKnown(block_hash));
         }
 
         if block.header.prev_hash == self.tip_header.hash() {
-            let parent_size = self
-                .store
-                .get_block(&self.tip_header.hash())
-                .ok()
-                .flatten()
-                .map(|b| b.serialized_size())
-                .unwrap_or(0);
+            let parent_size = self.tip_block_size;
             let recent_ts = self.recent_timestamps_at(self.tip_header.height, MTP_WINDOW);
             let seed_key = self.seed_key_for_height(block.header.height);
 
@@ -770,6 +853,7 @@ impl ChainState {
                 |nf| self.store.is_nullifier_spent(nf).unwrap_or(true),
             )?;
 
+            let blk_size = block.serialized_size();
             self.store
                 .put_block(&block, &archived, &snap.mutator_set, &snap.fee_ring)
                 .map_err(|e| format!("storage write failed: {e}"))?;
@@ -780,6 +864,7 @@ impl ChainState {
 
             let h = block.header.height;
             self.tip_header = block.header;
+            self.tip_block_size = blk_size;
             self.mutator_set = snap.mutator_set;
             self.fee_ring = snap.fee_ring;
             self.prune_mempool();
@@ -814,19 +899,19 @@ impl ChainState {
             return Err("side block coinbase extra_data exceeds max length".into());
         }
         let h = block.header.height;
-        if h != parent_blk.header.height + 1 {
+        if h != parent_blk.header.height.saturating_add(1) {
             return Err("side block height mismatch".into());
         }
-        if block.header.timestamp > unix_now().saturating_add(MAX_FUTURE_BLOCK_TIME_SECS) {
-            return Err("side block timestamp exceeds future cap".into());
+        // Reject dead/deep fork spam below rolling finality window (prevents Genesis-fork disk DoS!)
+        let min_fork_height = self.tip_header.height.saturating_sub(self.max_reorg_depth);
+        if h <= min_fork_height {
+            return Err(format!(
+                "side block at height {h} is below rolling finality window (min > {min_fork_height})"
+            ));
         }
-        if self.store.get_hash_by_height(parent_blk.header.height).ok().flatten()
-            == Some(parent_blk.header.hash())
-        {
-            let recent_ts = self.recent_timestamps_at(parent_blk.header.height, MTP_WINDOW);
-            validate_timestamp(block.header.timestamp, &recent_ts, unix_now())
-                .map_err(|e| format!("side block timestamp invalid: {e}"))?;
-        }
+        let recent_ts = self.recent_timestamps_from_hash(&block.header.prev_hash, MTP_WINDOW);
+        validate_timestamp(block.header.timestamp, &recent_ts, unix_now())
+            .map_err(|e| format!("side block timestamp invalid: {e}"))?;
         let expected_target = compute_next_target(
             &self.asert_anchor,
             parent_blk.header.height,
@@ -915,49 +1000,69 @@ impl ChainState {
     }
 
     fn reorg_to_tip(&mut self, new_tip_block: Block) -> Result<ApplyOutcome, String> {
-        let mut branch_rev = vec![new_tip_block];
+        // Walk HEADERS first to locate common ancestor and enforce max_reorg_depth BEFORE loading full 4 MiB blocks!
+        let mut branch_hashes_rev: Vec<Hash> = Vec::new();
+        let mut cur_prev = new_tip_block.header.prev_hash;
         let common_ancestor_header: BlockHeader;
         let common_ancestor_size: usize;
 
         loop {
-            let cur = branch_rev.last().unwrap();
-            let prev_hash = cur.header.prev_hash;
-            let Some(prev_blk) = self
+            let Some(prev_hdr) = self
                 .store
-                .get_block(&prev_hash)
+                .get_header(&cur_prev)
                 .map_err(|e| format!("storage read error during reorg: {e}"))?
             else {
                 return Ok(ApplyOutcome::NeedSync);
             };
-
             let is_canonical = self
                 .store
-                .get_hash_by_height(prev_blk.header.height)
+                .get_hash_by_height(prev_hdr.height)
                 .ok()
                 .flatten()
-                == Some(prev_hash);
-
+                == Some(cur_prev);
             if is_canonical {
-                common_ancestor_size = prev_blk.serialized_size();
-                common_ancestor_header = prev_blk.header;
+                let reorg_depth = self.tip_header.height.saturating_sub(prev_hdr.height);
+                if reorg_depth > self.max_reorg_depth {
+                    return Err(format!(
+                        "anti-51% finality guard rejected deep reorg of {reorg_depth} blocks (max {})",
+                        self.max_reorg_depth
+                    ));
+                }
+                let Some(anc_blk) = self
+                    .store
+                    .get_block(&cur_prev)
+                    .map_err(|e| format!("storage read error during reorg: {e}"))?
+                else {
+                    return Err("missing common ancestor full block for reorg".into());
+                };
+                common_ancestor_size = anc_blk.serialized_size();
+                common_ancestor_header = prev_hdr;
                 break;
             }
-            branch_rev.push(prev_blk);
+            if branch_hashes_rev.len() as u64 > self.max_reorg_depth.saturating_add(64) {
+                return Err("side branch exceeds max reorg depth".into());
+            }
+            branch_hashes_rev.push(cur_prev);
+            cur_prev = prev_hdr.prev_hash;
         }
 
         let reorg_depth = self
             .tip_header
             .height
             .saturating_sub(common_ancestor_header.height);
-        if self.max_reorg_depth > 0 && reorg_depth > self.max_reorg_depth {
-            return Err(format!(
-                "anti-51% finality guard rejected deep reorg of {reorg_depth} blocks (max {})",
-                self.max_reorg_depth
-            ));
-        }
 
-        branch_rev.reverse();
-        let branch_blocks = branch_rev;
+        let mut branch_blocks = Vec::with_capacity(branch_hashes_rev.len() + 1);
+        for bh in branch_hashes_rev.into_iter().rev() {
+            let Some(blk) = self
+                .store
+                .get_block(&bh)
+                .map_err(|e| format!("storage read error during reorg: {e}"))?
+            else {
+                return Ok(ApplyOutcome::NeedSync);
+            };
+            branch_blocks.push(blk);
+        }
+        branch_blocks.push(new_tip_block);
 
         let anc_hash = common_ancestor_header.hash();
         let anc_snap = self
@@ -1034,11 +1139,14 @@ impl ChainState {
             )
             .map_err(|e| format!("atomic reorg commit failed: {e}"))?;
 
-        let new_tip_hdr = branch_blocks.last().unwrap().header.clone();
+        let new_tip_blk = branch_blocks.last().unwrap();
+        let new_tip_hdr = new_tip_blk.header.clone();
+        let new_tip_size = new_tip_blk.serialized_size();
         let new_tip_hash = new_tip_hdr.hash();
         let new_height = new_tip_hdr.height;
 
         self.tip_header = new_tip_hdr;
+        self.tip_block_size = new_tip_size;
         self.mutator_set = cur_ms;
         self.fee_ring = cur_ring;
 
@@ -1141,6 +1249,7 @@ struct StatusResponse {
     mutator_set_root: String,
     aocl_root: String,
     mempool_size: usize,
+    eligible_mempool_size: usize,
     fee_buffer_queued: u64,
 }
 
@@ -1180,6 +1289,7 @@ async fn rpc_status(State(app): State<Arc<AppState>>) -> Json<StatusResponse> {
         mutator_set_root: chain.mutator_set.root().to_hex(),
         aocl_root: chain.mutator_set.aocl_root().to_hex(),
         mempool_size: chain.mempool.len(),
+        eligible_mempool_size: chain.eligible_mempool_count(),
         fee_buffer_queued: chain.fee_ring.total_queued(),
     })
 }
@@ -1209,14 +1319,20 @@ async fn rpc_submit_block(
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?
     };
     let hash = block.header.hash();
+    let accepted = matches!(
+        outcome,
+        ApplyOutcome::ExtendedTip(_)
+            | ApplyOutcome::Reorged { .. }
+            | ApplyOutcome::StoredSideBlock(_)
+    );
     match outcome {
         ApplyOutcome::ExtendedTip(_) | ApplyOutcome::Reorged { .. } => {
-            let _ = app.net_tx.send(NetCommand::BroadcastBlock(block)).await;
+            let _ = app.net_tx.try_send(NetCommand::BroadcastBlock(block));
         }
         _ => {}
     }
     Ok(Json(serde_json::json!({
-        "accepted": true,
+        "accepted": accepted,
         "hash": hash.to_hex(),
         "outcome": format!("{outcome:?}")
     })))
@@ -1230,10 +1346,10 @@ async fn rpc_submit_tx(
         let mut chain = app.write_chain();
         chain
             .add_to_mempool(tx.clone())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+            .map_err(|(e, _)| (StatusCode::BAD_REQUEST, e))?
     };
     if is_new {
-        let _ = app.net_tx.send(NetCommand::SubmitLocalTx(tx)).await;
+        let _ = app.net_tx.try_send(NetCommand::SubmitLocalTx(tx));
     }
     Ok(Json(serde_json::json!({ "accepted": true, "txid": txid.to_hex() })))
 }
@@ -1246,7 +1362,7 @@ async fn rpc_dial(
         .multiaddr
         .parse()
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid multiaddr: {e}")))?;
-    let _ = app.net_tx.send(NetCommand::Dial(addr)).await;
+    let _ = app.net_tx.try_send(NetCommand::Dial(addr));
     Ok(Json(serde_json::json!({ "dialing": req.multiaddr })))
 }
 
@@ -1271,10 +1387,17 @@ async fn rpc_check_nullifiers(
         .filter_map(|s| Hash::from_hex(s).ok())
         .collect();
     let chain = app.read_chain();
-    let spent = chain
+    let mut spent = chain
         .store
         .filter_spent_nullifiers(&candidates)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Also include pending mempool nullifiers so back-to-back wallet sends never collide!
+    let mut spent_set: HashSet<Hash> = spent.iter().copied().collect();
+    for nf in &candidates {
+        if chain.mempool_nullifiers.contains(nf) && spent_set.insert(*nf) {
+            spent.push(*nf);
+        }
+    }
     Ok(Json(spent.into_iter().map(|h| h.to_hex()).collect()))
 }
 
@@ -1294,9 +1417,9 @@ async fn rpc_archival_outputs(
             format!("archival query span exceeds max {MAX_RPC_ARCHIVAL_RANGE} blocks per page"),
         ));
     }
-    let records = chain
+    let (records, _) = chain
         .store
-        .get_archival_outputs(from, to)
+        .get_archival_outputs_capped(from, to, MAX_RPC_ARCHIVAL_RECORDS)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(records))
 }
@@ -1308,7 +1431,8 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Write a fresh 256-bit `.rpc_cookie` with strict `0600` permissions (or persist explicit token).
+/// Write a fresh 256-bit `.rpc_cookie` atomically with strict `0600` permissions on Unix
+/// (eliminates 0644 -> 0600 TOCTOU permission race!).
 fn init_rpc_cookie(data_dir: &PathBuf, explicit_token: Option<String>) -> anyhow::Result<(String, PathBuf)> {
     let token = match explicit_token {
         Some(t) if t.len() >= 16 => t,
@@ -1320,11 +1444,25 @@ fn init_rpc_cookie(data_dir: &PathBuf, explicit_token: Option<String>) -> anyhow
         }
     };
     let cookie_path = data_dir.join(".rpc_cookie");
-    std::fs::write(&cookie_path, &token)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cookie_path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp_path = data_dir.join(".rpc_cookie.tmp");
+        let _ = std::fs::remove_file(&tmp_path);
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(token.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, &cookie_path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&cookie_path, &token)?;
     }
     Ok((token, cookie_path))
 }
@@ -1334,28 +1472,22 @@ async fn request_headers_from(app: &Arc<AppState>, peer: PeerId) {
         let chain = app.read_chain();
         (chain.network.magic(), chain.build_block_locator())
     };
-    let _ = app
-        .net_tx
-        .send(NetCommand::SendSyncRequest {
-            peer,
-            request: SyncRequest::GetHeaders {
-                magic,
-                locator,
-                max_headers: MAX_SYNC_HEADERS,
-            },
-        })
-        .await;
+    let _ = app.net_tx.try_send(NetCommand::SendSyncRequest {
+        peer,
+        request: SyncRequest::GetHeaders {
+            magic,
+            locator,
+            max_headers: MAX_SYNC_HEADERS,
+        },
+    });
 }
 
 async fn penalize_peer(app: &Arc<AppState>, peer: PeerId, penalty: u32, reason: impl Into<String>) {
-    let _ = app
-        .net_tx
-        .send(NetCommand::PenalizePeer {
-            peer,
-            penalty,
-            reason: reason.into(),
-        })
-        .await;
+    let _ = app.net_tx.try_send(NetCommand::PenalizePeer {
+        peer,
+        penalty,
+        reason: reason.into(),
+    });
 }
 
 #[tokio::main]
@@ -1472,33 +1604,38 @@ async fn main() -> anyhow::Result<()> {
                         let mut chain = p2p_state.write_chain();
                         chain.add_to_mempool(tx)
                     };
-                    if let Err(e) = res {
-                        warn!("Rejected P2P fluff tx from {peer}: {e}");
-                        penalize_peer(&p2p_state, peer, 25, format!("invalid fluff tx: {e}")).await;
+                    if let Err((e, should_penalize)) = res {
+                        if should_penalize {
+                            warn!("Rejected invalid P2P fluff tx from {peer}: {e}");
+                            penalize_peer(&p2p_state, peer, 25, format!("invalid fluff tx: {e}"))
+                                .await;
+                        }
                     }
                 }
                 NetEvent::StemTxReceived { peer, tx } => {
-                    // Validate incoming Dandelion++ Stem tx BEFORE forwarding, AND only forward
-                    // if newly seen (`is_new == true`) to prevent infinite stem amplification loops!
                     let res = {
                         let mut chain = p2p_state.write_chain();
                         chain.add_to_mempool(tx.clone())
                     };
                     match res {
                         Ok((_, true)) => {
-                            let _ = p2p_state
-                                .net_tx
-                                .send(NetCommand::ForwardValidatedStemTx {
-                                    from_peer: peer,
-                                    tx,
-                                })
-                                .await;
+                            let _ = p2p_state.net_tx.try_send(NetCommand::ForwardValidatedStemTx {
+                                from_peer: peer,
+                                tx,
+                            });
                         }
-                        Ok((_, false)) => {} // Already known; break any stem cycle cleanly
-                        Err(e) => {
-                            warn!("Dropped invalid Dandelion++ Stem tx from {peer}: {e}");
-                            penalize_peer(&p2p_state, peer, 25, format!("invalid stem tx: {e}"))
+                        Ok((_, false)) => {}
+                        Err((e, should_penalize)) => {
+                            if should_penalize {
+                                warn!("Dropped invalid Dandelion++ Stem tx from {peer}: {e}");
+                                penalize_peer(
+                                    &p2p_state,
+                                    peer,
+                                    25,
+                                    format!("invalid stem tx: {e}"),
+                                )
                                 .await;
+                            }
                         }
                     }
                 }
@@ -1527,13 +1664,35 @@ async fn main() -> anyhow::Result<()> {
                                 if magic != chain.network.magic() {
                                     SyncResponse::Error("network magic mismatch".into())
                                 } else {
+                                    // Deduplicate hashes & enforce strict serialized byte budget
+                                    // (eliminates CBOR/wire batch overflow & 240 MiB amplification DoS!)
                                     let mut blocks = Vec::new();
+                                    let mut seen_req = HashSet::new();
+                                    let mut batch_bytes = 0usize;
                                     for h in hashes.into_iter().take(MAX_SYNC_BLOCKS_BATCH) {
+                                        if !seen_req.insert(h) {
+                                            continue;
+                                        }
                                         if let Ok(Some(blk)) = chain.store.get_block(&h) {
+                                            // Never serve STARK-pruned blocks for IBD
+                                            let has_pruned_tx = blk
+                                                .transactions
+                                                .iter()
+                                                .any(|t| t.stark_proof.is_empty());
+                                            if has_pruned_tx {
+                                                continue;
+                                            }
+                                            let sz = blk.serialized_size();
+                                            if !blocks.is_empty()
+                                                && batch_bytes + sz > MAX_SYNC_BLOCKS_BYTES
+                                            {
+                                                break;
+                                            }
+                                            batch_bytes = batch_bytes.saturating_add(sz);
                                             blocks.push(blk);
                                         }
                                     }
-                                    info!(peer = %peer, count = blocks.len(), "Serving full block batch");
+                                    info!(peer = %peer, count = blocks.len(), bytes = batch_bytes, "Serving full block batch");
                                     SyncResponse::Blocks(blocks)
                                 }
                             }
@@ -1545,12 +1704,17 @@ async fn main() -> anyhow::Result<()> {
                     };
                     let _ = p2p_state
                         .net_tx
-                        .send(NetCommand::SendSyncResponse { channel, response })
-                        .await;
+                        .try_send(NetCommand::SendSyncResponse { channel, response });
                 }
                 NetEvent::SyncResponseReceived { peer, response } => match response {
                     SyncResponse::Headers(headers) => {
                         if headers.is_empty() {
+                            continue;
+                        }
+                        if headers.len() > MAX_SYNC_HEADERS as usize {
+                            warn!("Peer {peer} exceeded MAX_SYNC_HEADERS ({})", headers.len());
+                            penalize_peer(&p2p_state, peer, 50, "oversized sync header batch")
+                                .await;
                             continue;
                         }
                         let (magic, needed_hashes, bad_reason) = {
@@ -1559,44 +1723,94 @@ async fn main() -> anyhow::Result<()> {
                             let mut needed = Vec::new();
                             let mut prev_h: Option<(Hash, u64)> = None;
                             let mut err_msg: Option<String> = None;
+                            // Track incoming branch headers by height for cross-epoch fork seed lookup!
+                            let mut batch_by_height: HashMap<u64, Hash> = HashMap::new();
 
-                            for hdr in &headers {
-                                if hdr.target < MIN_TARGET || hdr.target > max_target {
-                                    err_msg = Some("header target out of consensus bounds".into());
-                                    needed.clear();
-                                    break;
-                                }
-                                if let Some((expected_prev, prev_height)) = prev_h {
-                                    if hdr.prev_hash != expected_prev
-                                        || hdr.height != prev_height + 1
-                                    {
-                                        err_msg = Some("discontinuous sync headers".into());
-                                        needed.clear();
-                                        break;
-                                    }
-                                }
-                                // Pre-validate RandomX PoW whenever the seed block is locally known
-                                let seed_h = derive_seed_height(hdr.height);
-                                if let Ok(Some(seed_blk_hash)) =
-                                    chain.store.get_hash_by_height(seed_h)
+                            // First header MUST connect to a locally known parent (prevents disconnected header DoS)
+                            if let Some(first) = headers.first() {
+                                if first.height == 0
+                                    || chain.store.get_header(&first.prev_hash).ok().flatten().is_none()
                                 {
-                                    let seed_key = derive_seed_key(chain.network, &seed_blk_hash);
-                                    if !chain.pow.verify_header(hdr, seed_key) {
-                                        err_msg = Some(format!(
-                                            "sync header at height {} failed RandomX PoW",
-                                            hdr.height
-                                        ));
+                                    err_msg = Some("disconnected sync header batch".into());
+                                }
+                            }
+
+                            if err_msg.is_none() {
+                                for hdr in &headers {
+                                    if hdr.target < MIN_TARGET || hdr.target > max_target {
+                                        err_msg =
+                                            Some("header target out of consensus bounds".into());
                                         needed.clear();
                                         break;
                                     }
-                                }
-                                let hash = hdr.hash();
-                                prev_h = Some((hash, hdr.height));
-                                if chain.store.get_block(&hash).ok().flatten().is_none() {
+                                    if let Some((expected_prev, prev_height)) = prev_h {
+                                        // Checked add prevents remote u64::MAX + 1 SIGABRT crash!
+                                        if hdr.prev_hash != expected_prev
+                                            || prev_height.checked_add(1) != Some(hdr.height)
+                                        {
+                                            err_msg = Some("discontinuous sync headers".into());
+                                            needed.clear();
+                                            break;
+                                        }
+                                    }
+                                    let hash = hdr.hash();
+                                    batch_by_height.insert(hdr.height, hash);
+                                    prev_h = Some((hash, hdr.height));
+
+                                    // Skip already-validated headers BEFORE running RandomX PoW (anti-CPU-DoS!)
+                                    if chain.store.get_header(&hash).ok().flatten().is_some() {
+                                        continue;
+                                    }
+
+                                    // Cross-epoch fork-safe RandomX seed lookup: check batch first, then fork ancestors, then canonical
+                                    let seed_h = derive_seed_height(hdr.height);
+                                    let seed_blk_hash = batch_by_height.get(&seed_h).copied().or_else(|| {
+                                        // Walk side-chain ancestors if parent is known
+                                        let mut cur = hdr.prev_hash;
+                                        for _ in 0..256 {
+                                            let Ok(Some(anc)) = chain.store.get_header(&cur) else {
+                                                break;
+                                            };
+                                            if anc.height == seed_h {
+                                                return Some(cur);
+                                            }
+                                            if anc.height < seed_h || anc.height == 0 {
+                                                break;
+                                            }
+                                            if chain
+                                                .store
+                                                .get_hash_by_height(anc.height)
+                                                .ok()
+                                                .flatten()
+                                                == Some(cur)
+                                            {
+                                                return chain
+                                                    .store
+                                                    .get_hash_by_height(seed_h)
+                                                    .ok()
+                                                    .flatten();
+                                            }
+                                            cur = anc.prev_hash;
+                                        }
+                                        chain.store.get_hash_by_height(seed_h).ok().flatten()
+                                    });
+
+                                    if let Some(sb_hash) = seed_blk_hash {
+                                        let seed_key = derive_seed_key(chain.network, &sb_hash);
+                                        if !chain.pow.verify_header(hdr, seed_key) {
+                                            err_msg = Some(format!(
+                                                "sync header at height {} failed RandomX PoW",
+                                                hdr.height
+                                            ));
+                                            needed.clear();
+                                            break;
+                                        }
+                                    }
+
                                     needed.push(hash);
-                                }
-                                if needed.len() >= MAX_SYNC_BLOCKS_BATCH {
-                                    break;
+                                    if needed.len() >= MAX_SYNC_BLOCKS_BATCH {
+                                        break;
+                                    }
                                 }
                             }
                             (chain.network.magic(), needed, err_msg)
@@ -1612,20 +1826,23 @@ async fn main() -> anyhow::Result<()> {
                                 count = needed_hashes.len(),
                                 "Headers-First PoW verified; requesting full blocks"
                             );
-                            let _ = p2p_state
-                                .net_tx
-                                .send(NetCommand::SendSyncRequest {
-                                    peer,
-                                    request: SyncRequest::GetBlocks {
-                                        magic,
-                                        hashes: needed_hashes,
-                                    },
-                                })
-                                .await;
+                            let _ = p2p_state.net_tx.try_send(NetCommand::SendSyncRequest {
+                                peer,
+                                request: SyncRequest::GetBlocks {
+                                    magic,
+                                    hashes: needed_hashes,
+                                },
+                            });
                         }
                     }
                     SyncResponse::Blocks(blocks) => {
                         if blocks.is_empty() {
+                            continue;
+                        }
+                        if blocks.len() > MAX_SYNC_BLOCKS_BATCH {
+                            warn!("Peer {peer} exceeded MAX_SYNC_BLOCKS_BATCH ({})", blocks.len());
+                            penalize_peer(&p2p_state, peer, 50, "oversized sync block batch")
+                                .await;
                             continue;
                         }
                         let count = blocks.len();
@@ -1679,7 +1896,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::clone(&app_state),
             rpc_security_middleware,
         ))
-        .layer(DefaultBodyLimit::max(MAX_WIRE_MESSAGE_SIZE))
+        .layer(DefaultBodyLimit::max(MAX_RPC_BODY_BYTES))
         .with_state(app_state);
 
     if let Some(sock_path) = args.rpc_unix {

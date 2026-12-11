@@ -22,8 +22,20 @@ impl U256 {
 
     pub fn saturating_add_u128(self, rhs: u128) -> Self {
         let (lo, carry) = self.lo.overflowing_add(rhs);
-        let hi = self.hi.saturating_add(carry as u128);
-        Self { hi, lo }
+        if carry {
+            if self.hi == u128::MAX {
+                return Self {
+                    hi: u128::MAX,
+                    lo: u128::MAX,
+                };
+            }
+            Self {
+                hi: self.hi + 1,
+                lo,
+            }
+        } else {
+            Self { hi: self.hi, lo }
+        }
     }
 
     pub fn to_le_bytes(self) -> [u8; 32] {
@@ -218,8 +230,10 @@ impl Transaction {
         for out in &self.outputs {
             hasher.update(out.commitment.as_bytes());
             hasher.update(&[out.view_tag]);
+            hasher.update(&(out.kem_ciphertext.len() as u32).to_le_bytes());
             hasher.update(&out.kem_ciphertext);
             hasher.update(&out.aead_nonce);
+            hasher.update(&(out.encrypted_note.len() as u32).to_le_bytes());
             hasher.update(&out.encrypted_note);
         }
         hasher.update(&self.fee.to_le_bytes());

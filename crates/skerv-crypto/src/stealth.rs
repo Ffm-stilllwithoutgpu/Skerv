@@ -288,6 +288,7 @@ impl StealthAddress {
         let mut raw_rand = [0u8; 32];
         getrandom::fill(&mut raw_rand).map_err(|_| StealthError::RngFailed)?;
         let randomness = word_to_hash(bytes_to_canonical_word(&raw_rand)).0;
+        raw_rand.zeroize();
 
         let mut nonce_bytes = [0u8; 24];
         getrandom::fill(&mut nonce_bytes).map_err(|_| StealthError::RngFailed)?;
@@ -301,17 +302,19 @@ impl StealthAddress {
         let commitment = note.commitment(&owner_pk);
         let aad = note_aead_aad(&commitment, derived.view_tag, &kem_ct);
 
-        let serialized_note = bincode::serde::encode_to_vec(&note, bincode::config::standard())
+        let mut serialized_note = bincode::serde::encode_to_vec(&note, bincode::config::standard())
             .map_err(|_| StealthError::EncryptionFailed)?;
         if serialized_note.len() + 2 > NOTE_PLAINTEXT_PADDED_LEN {
+            serialized_note.zeroize();
             return Err(StealthError::EncryptionFailed);
         }
         let mut padded = [0u8; NOTE_PLAINTEXT_PADDED_LEN];
         padded[..2].copy_from_slice(&(serialized_note.len() as u16).to_le_bytes());
         padded[2..2 + serialized_note.len()].copy_from_slice(&serialized_note);
+        serialized_note.zeroize();
 
         // Layer 1 (Inner): AES-256-GCM-SIV (RFC 8452 SPN Block AEAD, key from SHA3-512)
-        let aes_nonce_bytes = derive_inner_aes_nonce(&nonce_bytes, &derived.aes_nonce_mask);
+        let mut aes_nonce_bytes = derive_inner_aes_nonce(&nonce_bytes, &derived.aes_nonce_mask);
         let aes_cipher = Aes256GcmSiv::new_from_slice(&derived.k_aes256)
             .map_err(|_| StealthError::EncryptionFailed)?;
         let inner_ct = aes_cipher
@@ -324,6 +327,7 @@ impl StealthAddress {
             )
             .map_err(|_| StealthError::EncryptionFailed)?;
         padded.zeroize();
+        aes_nonce_bytes.zeroize();
 
         // Layer 2 (Outer): XChaCha20-Poly1305 (ARX Stream AEAD, independent key from BLAKE3)
         let chacha_cipher = XChaCha20Poly1305::new_from_slice(&derived.k_xchacha20)
@@ -446,20 +450,23 @@ impl StealthScanner {
         &self,
         output: &StealthOutputData,
     ) -> Result<Option<(NotePlaintext, Hash)>, StealthError> {
-        if output.kem_ciphertext.len() != MLKEM1024_CT_LEN {
-            return Err(StealthError::InvalidCiphertext);
+        if output.kem_ciphertext.len() != MLKEM1024_CT_LEN
+            || output.encrypted_note.len() != NOTE_CIPHERTEXT_FIXED_LEN
+        {
+            return Ok(None);
         }
 
         // 1. Decapsulate ML-KEM-1024 (FIPS 203 Module-LWE Lattices)
-        let mlkem_ct_arr: MlKemCiphertext<MlKem1024> = output
-            .kem_ciphertext
-            .as_slice()
-            .try_into()
-            .map_err(|_| StealthError::InvalidCiphertext)?;
-        let ss_mlkem = self.mlkem_dk.decapsulate(&mlkem_ct_arr);
+        let mlkem_ct_arr: MlKemCiphertext<MlKem1024> = match output.kem_ciphertext.as_slice().try_into()
+        {
+            Ok(arr) => arr,
+            Err(_) => return Ok(None),
+        };
+        let mut ss_mlkem = self.mlkem_dk.decapsulate(&mlkem_ct_arr);
 
         // 2. Dual-Hash Combiner & View-Tag reject
         let derived = combine_kem_secrets(ss_mlkem.as_ref(), &output.kem_ciphertext);
+        ss_mlkem.zeroize();
         if derived.view_tag != output.view_tag {
             return Ok(None);
         }
@@ -481,7 +488,7 @@ impl StealthScanner {
         };
 
         // 5. Inner AEAD unwrap: AES-256-GCM-SIV
-        let aes_nonce_bytes = derive_inner_aes_nonce(&output.aead_nonce, &derived.aes_nonce_mask);
+        let mut aes_nonce_bytes = derive_inner_aes_nonce(&output.aead_nonce, &derived.aes_nonce_mask);
         let aes_cipher = Aes256GcmSiv::new_from_slice(&derived.k_aes256)
             .map_err(|_| StealthError::DecryptionFailed)?;
         let mut plaintext_bytes = match aes_cipher.decrypt(
@@ -491,8 +498,14 @@ impl StealthScanner {
                 aad: &aad,
             },
         ) {
-            Ok(pt) => pt,
-            Err(_) => return Ok(None),
+            Ok(pt) => {
+                aes_nonce_bytes.zeroize();
+                pt
+            }
+            Err(_) => {
+                aes_nonce_bytes.zeroize();
+                return Ok(None);
+            }
         };
 
         if plaintext_bytes.len() != NOTE_PLAINTEXT_PADDED_LEN {
@@ -502,17 +515,27 @@ impl StealthScanner {
         let inner_len = u16::from_le_bytes([plaintext_bytes[0], plaintext_bytes[1]]) as usize;
         if inner_len + 2 > NOTE_PLAINTEXT_PADDED_LEN {
             plaintext_bytes.zeroize();
-            return Err(StealthError::DecryptionFailed);
+            return Ok(None);
         }
         let decoded: Result<(NotePlaintext, usize), _> = bincode::serde::decode_from_slice(
             &plaintext_bytes[2..2 + inner_len],
             bincode::config::standard(),
         );
         plaintext_bytes.zeroize();
-        let (note, _) = decoded.map_err(|_| StealthError::DecryptionFailed)?;
+        let (note, _) = match decoded {
+            Ok(v) => v,
+            Err(_) => return Ok(None),
+        };
+
+        // Strictly verify sender did not substitute a reused `one_time_salt` or non-canonical randomness!
+        if note.one_time_salt != derived.one_time_salt
+            || hash_to_word(&Hash(note.randomness)).is_none()
+        {
+            return Ok(None);
+        }
 
         let expected_owner_pk =
-            derive_one_time_owner_pk(&self.spend_root_hash, &note.one_time_salt);
+            derive_one_time_owner_pk(&self.spend_root_hash, &derived.one_time_salt);
 
         if note.commitment(&expected_owner_pk) != output.commitment {
             return Ok(None);
@@ -540,25 +563,28 @@ impl StealthWalletKeys {
         s3_mlkem.update(seed);
         let mut s3_m = s3_mlkem.finalize();
 
-        let b3_d = Hash::blake3_domain(b"SKERV_WALLET_MLKEM1024_D_V3", seed);
-        let b3_z = Hash::blake3_domain(b"SKERV_WALLET_MLKEM1024_Z_V3", seed);
+        let mut b3_d = Hash::blake3_domain(b"SKERV_WALLET_MLKEM1024_D_V3", seed).0;
+        let mut b3_z = Hash::blake3_domain(b"SKERV_WALLET_MLKEM1024_Z_V3", seed).0;
         let mut mlkem_seed = [0u8; 64];
         for i in 0..32 {
-            mlkem_seed[i] = b3_d.0[i] ^ s3_m[i];
-            mlkem_seed[32 + i] = b3_z.0[i] ^ s3_m[32 + i];
+            mlkem_seed[i] = b3_d[i] ^ s3_m[i];
+            mlkem_seed[32 + i] = b3_z[i] ^ s3_m[32 + i];
         }
         s3_m.zeroize();
+        b3_d.zeroize();
+        b3_z.zeroize();
 
         let mut s3_spend = Sha3_512::new();
         s3_spend.update(b"SKERV_WALLET_SPEND_SHA3_V3");
         s3_spend.update(seed);
         let mut s3_sp = s3_spend.finalize();
-        let b3_sp = Hash::blake3_domain(b"SKERV_WALLET_SPEND_B3_V3", seed);
+        let mut b3_sp = Hash::blake3_domain(b"SKERV_WALLET_SPEND_B3_V3", seed).0;
         let mut raw_spend = [0u8; 32];
         for i in 0..32 {
-            raw_spend[i] = b3_sp.0[i] ^ s3_sp[i];
+            raw_spend[i] = b3_sp[i] ^ s3_sp[i];
         }
         s3_sp.zeroize();
+        b3_sp.zeroize();
         let spend_secret = word_to_hash(bytes_to_canonical_word(&raw_spend)).0;
         raw_spend.zeroize();
 

@@ -27,10 +27,12 @@ pub enum MutatorSetError {
     DoubleSpend,
     #[error("invalid non-canonical nullifier commitment")]
     NonCanonicalNullifier,
-    #[error("anchor root {root} at height {height} is outside the 64-block anchor window")]
+    #[error("anchor root {root} at height {height} is outside the anchor window")]
     ExpiredAnchorRoot { root: Hash, height: u64 },
     #[error("AOCL Depth-40 tree capacity reached")]
     TreeFull,
+    #[error("OS CSPRNG failure")]
+    RngFailed,
 }
 
 /// Precomputed empty-subtree zero hashes for Depth-40 Eidos Merkle Tree.
@@ -84,6 +86,8 @@ impl AoclFrontier {
     /// Append a canonical 32-byte note commitment in O(40) time and O(1) memory,
     /// returning its 0-based leaf index.
     pub fn append(&mut self, commitment: Hash) -> u64 {
+        let max_leaves = 1u64 << AOCL_TREE_DEPTH;
+        assert!(self.leaf_count < max_leaves, "AOCL Depth-40 tree capacity reached");
         let leaf_index = self.leaf_count;
         self.leaf_count = self.leaf_count.saturating_add(1);
 
@@ -195,7 +199,7 @@ impl LocalAoclTree {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NullifierAcc {
     count: u64,
-    xor_digest: [u8; 32],
+    rolling_hash: [u8; 32],
 }
 
 impl NullifierAcc {
@@ -208,14 +212,15 @@ impl NullifierAcc {
     }
 
     /// Construct a `RemovalRecordData` for a real note being spent, bound to its exact
-    /// in-circuit deterministic nullifier `zk_real_nullifier(commitment, spend_secret)`.
+    /// in-circuit deterministic nullifier `zk_real_nullifier(commitment, leaf_index, spend_secret)`.
     pub fn build_real_removal_record(
         commitment: &Hash,
+        leaf_index: u64,
         spend_secret: &[u8; 32],
     ) -> RemovalRecordData {
         let c_w = hash_to_word(commitment).unwrap_or_else(|| bytes_to_canonical_word(&commitment.0));
         let sk_w = bytes_to_canonical_word(spend_secret);
-        let nullifier = word_to_hash(zk_real_nullifier(c_w, sk_w));
+        let nullifier = word_to_hash(zk_real_nullifier(c_w, leaf_index, sk_w));
         RemovalRecordData {
             nullifier_commitment: nullifier,
         }
@@ -223,18 +228,18 @@ impl NullifierAcc {
 
     /// Construct a cryptographically indistinguishable dummy `RemovalRecordData` bound to
     /// its in-circuit `zk_dummy_nullifier(dummy_randomness)`.
-    pub fn build_dummy_removal_record() -> (RemovalRecordData, [u8; 32]) {
+    pub fn build_dummy_removal_record() -> Result<(RemovalRecordData, [u8; 32]), MutatorSetError> {
         let mut raw = [0u8; 32];
-        let _ = getrandom::fill(&mut raw);
+        getrandom::fill(&mut raw).map_err(|_| MutatorSetError::RngFailed)?;
         let rand_w = bytes_to_canonical_word(&raw);
         let canonical_rand = word_to_hash(rand_w).0;
         let nullifier = word_to_hash(zk_dummy_nullifier(rand_w));
-        (
+        Ok((
             RemovalRecordData {
                 nullifier_commitment: nullifier,
             },
             canonical_rand,
-        )
+        ))
     }
 
     /// Validate that a removal record carries a canonical Goldilocks `Word` nullifier.
@@ -245,13 +250,15 @@ impl NullifierAcc {
         Ok(())
     }
 
-    /// Absorb a spent nullifier into the O(1) rolling accumulator commitment.
+    /// Absorb a spent nullifier into the collision-resistant sequential BLAKE3 accumulator.
     pub fn record_spent(&mut self, record: &RemovalRecordData) -> Result<(), MutatorSetError> {
         Self::validate_record_format(record)?;
-        let h = Hash::blake3_domain(b"SKERV_NULLIFIER_ACC_V3", record.nullifier_commitment.as_bytes());
-        for i in 0..32 {
-            self.xor_digest[i] ^= h.0[i];
-        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"SKERV_NULLIFIER_ACC_V4");
+        hasher.update(&self.rolling_hash);
+        hasher.update(record.nullifier_commitment.as_bytes());
+        hasher.update(&self.count.to_le_bytes());
+        self.rolling_hash = *hasher.finalize().as_bytes();
         self.count = self.count.saturating_add(1);
         Ok(())
     }
@@ -259,9 +266,9 @@ impl NullifierAcc {
     /// Compute the 32-byte commitment over the spent nullifier accumulator.
     pub fn digest(&self) -> Hash {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"SKERV_NULLIFIER_STATE_V3");
+        hasher.update(b"SKERV_NULLIFIER_STATE_V4");
         hasher.update(&self.count.to_le_bytes());
-        hasher.update(&self.xor_digest);
+        hasher.update(&self.rolling_hash);
         Hash(*hasher.finalize().as_bytes())
     }
 }
@@ -419,18 +426,22 @@ mod tests {
         ms.commit_block_root(1);
         let root_h1 = ms.aocl_root();
 
-        for h in 2u64..=64 {
+        for h in 2u64..=(MUTATOR_SET_ANCHOR_WINDOW as u64) {
             let c = word_to_hash(bytes_to_canonical_word(&[h as u8; 32]));
             ms.add_commitment(c);
             ms.commit_block_root(h);
         }
         assert!(ms.anchor_window.contains(1, &root_h1));
 
-        let rr = NullifierAcc::build_real_removal_record(&c1, &[7u8; 32]);
+        let rr = NullifierAcc::build_real_removal_record(&c1, 0, &[7u8; 32]);
         ms.verify_removal_with_anchor(1, &root_h1, &rr, |nf| spent.contains(nf))
-            .expect("valid within 64-block window");
+            .expect("valid within anchor window");
         spent.insert(rr.nullifier_commitment);
         ms.apply_removal(&rr).unwrap();
+
+        // Faerie Gold protection: same commitment at a different leaf index produces a distinct nullifier
+        let rr_leaf1 = NullifierAcc::build_real_removal_record(&c1, 1, &[7u8; 32]);
+        assert_ne!(rr.nullifier_commitment, rr_leaf1.nullifier_commitment);
 
         // Double spend immediately rejected with 0% false positives
         let err = ms
@@ -438,8 +449,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, MutatorSetError::DoubleSpend);
 
-        // One more block expires height 1 from the 64-block anchor window
-        ms.commit_block_root(65);
+        // One more block expires height 1 from the anchor window
+        ms.commit_block_root((MUTATOR_SET_ANCHOR_WINDOW as u64) + 1);
         assert!(!ms.anchor_window.contains(1, &root_h1));
     }
 }

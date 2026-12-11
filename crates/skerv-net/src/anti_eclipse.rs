@@ -11,7 +11,7 @@ use skerv_core::{
     PEER_BAN_THRESHOLD,
 };
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
 const MAX_TRACKED_BAN_ENTRIES: usize = 10_000;
@@ -27,7 +27,8 @@ pub fn classify_multiaddr(addr: &Multiaddr) -> PeerClass {
         match proto {
             Protocol::Onion(_, _) | Protocol::Onion3(_) => return PeerClass::OnionOrI2p,
             Protocol::Dns(ref name) | Protocol::Dns4(ref name) | Protocol::Dns6(ref name) => {
-                if name.ends_with(".onion") || name.ends_with(".i2p") {
+                let norm = name.trim_end_matches('.').to_ascii_lowercase();
+                if norm.ends_with(".onion") || norm.ends_with(".i2p") {
                     return PeerClass::OnionOrI2p;
                 }
             }
@@ -37,9 +38,67 @@ pub fn classify_multiaddr(addr: &Multiaddr) -> PeerClass {
     PeerClass::Clearnet
 }
 
+/// Returns `true` only for routable network multiaddrs (rejects `/memory/...`, private/loopback IPs
+/// for PEX poisoning prevention unless in Tor mode where `.onion`/`.i2p` is required).
+pub fn is_valid_pex_addr(addr: &Multiaddr, tor_only: bool) -> bool {
+    let mut has_network = false;
+    let mut has_port = false;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::Onion3(_) | Protocol::Onion(_, _) => {
+                return tor_only;
+            }
+            Protocol::Dns(ref name) | Protocol::Dns4(ref name) | Protocol::Dns6(ref name) => {
+                let norm = name.trim_end_matches('.').to_ascii_lowercase();
+                let is_hidden = norm.ends_with(".onion") || norm.ends_with(".i2p");
+                if is_hidden != tor_only {
+                    return false;
+                }
+                has_network = true;
+            }
+            Protocol::Ip4(ip) => {
+                if tor_only
+                    || ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_unspecified()
+                    || ip.is_link_local()
+                    || ip.is_multicast()
+                {
+                    return false;
+                }
+                has_network = true;
+            }
+            Protocol::Ip6(ip) => {
+                if tor_only
+                    || ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80
+                {
+                    return false;
+                }
+                has_network = true;
+            }
+            Protocol::Tcp(_) | Protocol::Udp(_) => has_port = true,
+            _ => {}
+        }
+    }
+    has_network && has_port
+}
+
 pub fn extract_ipv4(addr: &Multiaddr) -> Option<Ipv4Addr> {
     for proto in addr.iter() {
         if let Protocol::Ip4(ip) = proto {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+pub fn extract_ipv6(addr: &Multiaddr) -> Option<Ipv6Addr> {
+    for proto in addr.iter() {
+        if let Protocol::Ip6(ip) = proto {
             return Some(ip);
         }
     }
@@ -55,32 +114,68 @@ pub fn ipv4_slash16(ip: Ipv4Addr) -> [u8; 2] {
     [octets[0], octets[1]]
 }
 
+pub fn extract_ipv6_slash48(addr: &Multiaddr) -> Option<[u8; 6]> {
+    extract_ipv6(addr).map(|ip| {
+        let o = ip.octets();
+        [o[0], o[1], o[2], o[3], o[4], o[5]]
+    })
+}
+
+/// Network subnet key for both IPv4 `/16` and IPv6 `/48` anti-eclipse enforcement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SubnetKey {
+    V4([u8; 2]),
+    V6([u8; 6]),
+}
+
+pub fn extract_subnet_key(addr: &Multiaddr) -> Option<SubnetKey> {
+    if let Some(ip) = extract_ipv4(addr) {
+        if !ip.is_loopback() {
+            return Some(SubnetKey::V4(ipv4_slash16(ip)));
+        }
+    }
+    if let Some(ip) = extract_ipv6(addr) {
+        if !ip.is_loopback() {
+            let o = ip.octets();
+            return Some(SubnetKey::V6([o[0], o[1], o[2], o[3], o[4], o[5]]));
+        }
+    }
+    None
+}
+
 /// Tracks active outbound & inbound peers and enforces Anti-Eclipse / Anti-FD-Exhaustion invariants.
 #[derive(Debug)]
 pub struct PeerGuard {
     /// If true, node operates in strict Tor/I2P isolation mode and refuses clearnet outbound dials.
     tor_only: bool,
-    /// Map of IPv4 `/16` prefix -> outbound PeerId (max 1 outbound peer per `/16`).
-    outbound_slash16: HashMap<[u8; 2], PeerId>,
+    /// If true, allows dialing `.onion`/`.i2p` via configured SOCKS5 proxy even without `tor_only`.
+    has_socks5_proxy: bool,
+    /// Map of IPv4 `/16` or IPv6 `/48` prefix -> outbound PeerId (max 1 outbound peer per subnet).
+    outbound_subnets: HashMap<SubnetKey, PeerId>,
     /// Set of active onion/I2P outbound peers.
     outbound_onion: HashSet<PeerId>,
     /// All active outbound peers (capped at `MAX_OUTBOUND_PEERS`).
     outbound_all: HashSet<PeerId>,
     /// All active inbound peers (capped at `MAX_INBOUND_PEERS`).
     inbound_all: HashSet<PeerId>,
-    /// Map of non-loopback IPv4 `/16` prefix -> inbound PeerIds (capped at `MAX_INBOUND_PER_SLASH16`).
-    inbound_slash16: HashMap<[u8; 2], HashSet<PeerId>>,
+    /// Map of public IPv4 `/16` or IPv6 `/48` prefix -> inbound PeerIds (capped at `MAX_INBOUND_PER_SLASH16`).
+    inbound_subnets: HashMap<SubnetKey, HashSet<PeerId>>,
 }
 
 impl PeerGuard {
     pub fn new(tor_only: bool) -> Self {
+        Self::with_proxy(tor_only, false)
+    }
+
+    pub fn with_proxy(tor_only: bool, has_socks5_proxy: bool) -> Self {
         Self {
             tor_only,
-            outbound_slash16: HashMap::new(),
+            has_socks5_proxy,
+            outbound_subnets: HashMap::new(),
             outbound_onion: HashSet::new(),
             outbound_all: HashSet::new(),
             inbound_all: HashSet::new(),
-            inbound_slash16: HashMap::new(),
+            inbound_subnets: HashMap::new(),
         }
     }
 
@@ -93,13 +188,13 @@ impl PeerGuard {
         match (self.tor_only, class) {
             // Tor/I2P mode strictly refuses clearnet dials to prevent correlation.
             (true, PeerClass::Clearnet) => return false,
-            // Clearnet mode isolates Tor/I2P peers unless explicitly enabled.
-            (false, PeerClass::OnionOrI2p) => return false,
+            // Clearnet mode without proxy refuses onion targets.
+            (false, PeerClass::OnionOrI2p) if !self.has_socks5_proxy => return false,
             _ => {}
         }
 
-        if let Some(prefix) = extract_ipv4_slash16(addr) {
-            if let Some(existing) = self.outbound_slash16.get(&prefix) {
+        if let Some(prefix) = extract_subnet_key(addr) {
+            if let Some(existing) = self.outbound_subnets.get(&prefix) {
                 if existing != peer_id {
                     return false;
                 }
@@ -116,13 +211,13 @@ impl PeerGuard {
         self.outbound_all.insert(peer_id);
         if classify_multiaddr(addr) == PeerClass::OnionOrI2p {
             self.outbound_onion.insert(peer_id);
-        } else if let Some(prefix) = extract_ipv4_slash16(addr) {
-            self.outbound_slash16.insert(prefix, peer_id);
+        } else if let Some(prefix) = extract_subnet_key(addr) {
+            self.outbound_subnets.insert(prefix, peer_id);
         }
         true
     }
 
-    /// Record an accepted inbound connection while enforcing global and per-`/16` anti-Sybil caps.
+    /// Record an accepted inbound connection while enforcing global and per-subnet anti-Sybil caps.
     pub fn register_inbound(&mut self, peer_id: PeerId, addr: &Multiaddr) -> bool {
         if self.inbound_all.contains(&peer_id) {
             return true;
@@ -130,18 +225,13 @@ impl PeerGuard {
         if self.inbound_all.len() >= MAX_INBOUND_PEERS {
             return false;
         }
-        // In clearnet mode, cap inbound peers per public IPv4 /16 subnet (Tor HiddenServicePort
-        // always arrives over 127.0.0.1 loopback, so skip per-/16 cap for loopback/Tor).
         if !self.tor_only {
-            if let Some(ip) = extract_ipv4(addr) {
-                if !ip.is_loopback() {
-                    let prefix = ipv4_slash16(ip);
-                    let set = self.inbound_slash16.entry(prefix).or_default();
-                    if set.len() >= MAX_INBOUND_PER_SLASH16 {
-                        return false;
-                    }
-                    set.insert(peer_id);
+            if let Some(prefix) = extract_subnet_key(addr) {
+                let set = self.inbound_subnets.entry(prefix).or_default();
+                if set.len() >= MAX_INBOUND_PER_SLASH16 {
+                    return false;
                 }
+                set.insert(peer_id);
             }
         }
         self.inbound_all.insert(peer_id);
@@ -152,20 +242,21 @@ impl PeerGuard {
     pub fn unregister_peer(&mut self, peer_id: &PeerId) {
         self.outbound_all.remove(peer_id);
         self.outbound_onion.remove(peer_id);
-        self.outbound_slash16.retain(|_, p| p != peer_id);
+        self.outbound_subnets.retain(|_, p| p != peer_id);
         self.inbound_all.remove(peer_id);
-        self.inbound_slash16.retain(|_, peers| {
+        self.inbound_subnets.retain(|_, peers| {
             peers.remove(peer_id);
             !peers.is_empty()
         });
     }
 }
 
-/// Per-peer misbehavior scorer with automatic 24-hour bans (Bitcoin Core standard).
+/// Per-peer AND per-IP misbehavior scorer with automatic 24-hour bans (prevents PeerId rotation evasion).
 #[derive(Debug, Default)]
 pub struct PeerScorer {
     scores: HashMap<PeerId, u32>,
     banned_until: HashMap<PeerId, Instant>,
+    banned_ips: HashMap<String, Instant>,
 }
 
 impl PeerScorer {
@@ -173,27 +264,46 @@ impl PeerScorer {
         Self::default()
     }
 
-    /// Add `penalty` misbehavior points to `peer`. Returns `true` if the peer crossed
-    /// `PEER_BAN_THRESHOLD` and is now banned for `PEER_BAN_DURATION_SECS` (24 hours).
+    /// Add `penalty` misbehavior points to `peer` (and optional public IP string).
+    /// Returns `true` if the peer crossed `PEER_BAN_THRESHOLD` and is now banned for 24 hours.
     pub fn penalize(&mut self, peer: PeerId, penalty: u32) -> bool {
+        self.penalize_with_ip(peer, None, penalty)
+    }
+
+    pub fn penalize_with_ip(&mut self, peer: PeerId, ip: Option<&str>, penalty: u32) -> bool {
         self.prune_expired();
         if self.scores.len() >= MAX_TRACKED_BAN_ENTRIES && !self.scores.contains_key(&peer) {
-            self.scores.clear();
+            // Evict lowest-score entry instead of wiping all tracked misbehavior!
+            if let Some((&min_p, _)) = self.scores.iter().min_by_key(|(_, s)| **s) {
+                self.scores.remove(&min_p);
+            }
         }
         let entry = self.scores.entry(peer).or_insert(0);
         *entry = entry.saturating_add(penalty);
         if *entry >= PEER_BAN_THRESHOLD {
             self.scores.remove(&peer);
+            let exp = Instant::now() + Duration::from_secs(PEER_BAN_DURATION_SECS);
             if self.banned_until.len() >= MAX_TRACKED_BAN_ENTRIES {
-                // Evict earliest expiring ban to stay strictly bounded in RAM
                 if let Some((&oldest_peer, _)) =
-                    self.banned_until.iter().min_by_key(|(_, exp)| **exp)
+                    self.banned_until.iter().min_by_key(|(_, e)| **e)
                 {
                     self.banned_until.remove(&oldest_peer);
                 }
             }
-            self.banned_until
-                .insert(peer, Instant::now() + Duration::from_secs(PEER_BAN_DURATION_SECS));
+            self.banned_until.insert(peer, exp);
+            if let Some(ip_str) = ip {
+                if self.banned_ips.len() >= MAX_TRACKED_BAN_ENTRIES {
+                    if let Some(oldest_ip) = self
+                        .banned_ips
+                        .iter()
+                        .min_by_key(|(_, e)| **e)
+                        .map(|(k, _)| k.clone())
+                    {
+                        self.banned_ips.remove(&oldest_ip);
+                    }
+                }
+                self.banned_ips.insert(ip_str.to_string(), exp);
+            }
             return true;
         }
         false
@@ -210,9 +320,20 @@ impl PeerScorer {
         false
     }
 
+    pub fn is_ip_banned(&mut self, ip: &str) -> bool {
+        if let Some(&until) = self.banned_ips.get(ip) {
+            if Instant::now() < until {
+                return true;
+            }
+            self.banned_ips.remove(ip);
+        }
+        false
+    }
+
     fn prune_expired(&mut self) {
         let now = Instant::now();
         self.banned_until.retain(|_, &mut until| now < until);
+        self.banned_ips.retain(|_, &mut until| now < until);
     }
 }
 

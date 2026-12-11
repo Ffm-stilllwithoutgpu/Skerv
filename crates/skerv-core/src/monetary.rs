@@ -122,6 +122,9 @@ impl FeeRingBuffer {
     /// returns the mature fee payout for block `H` and distributes `collected_fees`
     /// into blocks `H+1 ..= H+100` (with remainder into `H+1`).
     pub fn advance(&mut self, collected_fees: u64) -> u64 {
+        if self.slots.len() != FEE_SMOOTHING_WINDOW {
+            self.slots.resize(FEE_SMOOTHING_WINDOW, 0);
+        }
         let payout = self.slots[0];
         // Shift left by 1 slot
         self.slots.rotate_left(1);

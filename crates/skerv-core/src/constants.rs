@@ -37,7 +37,11 @@ pub const TRANSFER_MATURITY: u64 = 10; // 10 confirmations (~20 min)
 pub const COINBASE_MATURITY: u64 = 60; // 60 confirmations (~2 hours)
 
 /// Mutator Set & Mempool anchor window.
-pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 64; // Last 64 blocks (~2 hours)
+/// With `MUTATOR_SET_ANCHOR_WINDOW = 16` (~32 min mempool survival) and
+/// `MIN_OUTPUT_UNLOCK_OFFSET = 26` (`16 + TRANSFER_MATURITY`), every transfer output is
+/// mathematically guaranteed >= 10 confirmations even if created against the oldest valid anchor!
+pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 16; // Last 16 blocks (~32 min)
+pub const MIN_OUTPUT_UNLOCK_OFFSET: u64 = (MUTATOR_SET_ANCHOR_WINDOW as u64) + TRANSFER_MATURITY; // 26 blocks
 pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices per removal record
 
 /// Consensus & ASERT difficulty parameters.

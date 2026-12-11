@@ -29,7 +29,12 @@ const NULLIFIERS_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("null
 /// Canonical height -> serialized `Vec<Hash>` of nullifiers spent in that block (for atomic reorg undo).
 const BLOCK_NULLIFIERS_TABLE: TableDefinition<u64, &[u8]> =
     TableDefinition::new("block_nullifiers");
+/// Bounded side-chain block index (`block_hash -> height`) for anti-disk-spam eviction.
+const SIDE_BLOCKS_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("side_blocks");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+
+/// Hard upper bound on non-canonical side blocks retained on disk (anti-disk-exhaustion DoS).
+pub const MAX_STORED_SIDE_BLOCKS: usize = 256;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -67,14 +72,33 @@ impl ChainStore {
             .begin_write()
             .map_err(|e| StorageError::Db(e.to_string()))?;
         {
-            let _ = write_txn.open_table(HEADERS_TABLE);
-            let _ = write_txn.open_table(HEIGHT_INDEX_TABLE);
-            let _ = write_txn.open_table(BLOCKS_TABLE);
-            let _ = write_txn.open_table(STATE_SNAPSHOTS_TABLE);
-            let _ = write_txn.open_table(ARCHIVAL_OUTPUTS_TABLE);
-            let _ = write_txn.open_table(NULLIFIERS_TABLE);
-            let _ = write_txn.open_table(BLOCK_NULLIFIERS_TABLE);
-            let _ = write_txn.open_table(META_TABLE);
+            write_txn
+                .open_table(HEADERS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(HEIGHT_INDEX_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(STATE_SNAPSHOTS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(ARCHIVAL_OUTPUTS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(NULLIFIERS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(BLOCK_NULLIFIERS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(SIDE_BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            write_txn
+                .open_table(META_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
         }
         write_txn
             .commit()
@@ -229,21 +253,71 @@ impl ChainStore {
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             meta.insert("fee_ring", fee_bytes.as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            // Remove from side-blocks table if previously stored as a side block
+            let mut side_tbl = write_txn
+                .open_table(SIDE_BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            let _ = side_tbl.remove(hash.as_bytes().as_slice());
+
+            // Atomic watermark-based pruning inside the SAME write transaction!
+            // Archival mode preserves full unpruned blocks so new nodes can ALWAYS sync IBD from Genesis,
+            // while pruning old snapshots & block_nullifiers beyond PRUNED_RETAIN_BLOCKS.
+            // Pruned/Miner modes also remove old blocks from BLOCKS_TABLE beyond PRUNED_RETAIN_BLOCKS.
+            if height > PRUNED_RETAIN_BLOCKS {
+                let target_prune = height - PRUNED_RETAIN_BLOCKS;
+                let last_pruned = meta
+                    .get("last_pruned_height")
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .and_then(|g| g.value().try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                for ph in (last_pruned + 1)..=target_prune {
+                    let ph_hash_opt: Option<[u8; 32]> = height_idx
+                        .get(ph)
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        .and_then(|g| g.value().try_into().ok());
+                    if let Some(ph_hash) = ph_hash_opt {
+                        if self.mode != NodeMode::Archival {
+                            let _ = blocks.remove(ph_hash.as_slice());
+                        }
+                        let _ = snaps.remove(ph_hash.as_slice());
+                    }
+                    let _ = blk_nf_tbl.remove(ph);
+                }
+                if target_prune > last_pruned {
+                    let p_bytes = target_prune.to_le_bytes();
+                    meta.insert("last_pruned_height", p_bytes.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
+
+            // Evict dead side blocks older than tip - PRUNED_RETAIN_BLOCKS
+            let min_side_h = height.saturating_sub(PRUNED_RETAIN_BLOCKS);
+            let mut stale_sides: Vec<[u8; 32]> = Vec::new();
+            for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
+                let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
+                if v.value() < min_side_h {
+                    if let Ok(arr) = k.value().try_into() {
+                        stale_sides.push(arr);
+                    }
+                }
+            }
+            for sh in stale_sides {
+                let _ = side_tbl.remove(sh.as_slice());
+                let _ = blocks.remove(sh.as_slice());
+                let _ = snaps.remove(sh.as_slice());
+            }
         }
         write_txn
             .commit()
             .map_err(|e| StorageError::Db(e.to_string()))?;
-
-        if height > PRUNED_RETAIN_BLOCKS {
-            let prune_height = height - PRUNED_RETAIN_BLOCKS;
-            self.prune_block_stark_proofs(prune_height)?;
-        }
 
         Ok(())
     }
 
     pub fn put_side_block(&self, block: &Block) -> Result<(), StorageError> {
         let hash = block.header.hash();
+        let height = block.header.height;
         let hdr_bytes = encode(&block.header)?;
         let blk_bytes = encode(block)?;
 
@@ -255,15 +329,38 @@ impl ChainStore {
             let mut headers = write_txn
                 .open_table(HEADERS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            headers
-                .insert(hash.as_bytes().as_slice(), hdr_bytes.as_slice())
-                .map_err(|e| StorageError::Db(e.to_string()))?;
-
             let mut blocks = write_txn
                 .open_table(BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+            let mut side_tbl = write_txn
+                .open_table(SIDE_BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            // Hard cap stored side blocks to prevent disk-exhaustion DoS
+            let mut existing: Vec<([u8; 32], u64)> = Vec::new();
+            for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
+                let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
+                if let Ok(arr) = k.value().try_into() {
+                    existing.push((arr, v.value()));
+                }
+            }
+            if existing.len() >= MAX_STORED_SIDE_BLOCKS {
+                existing.sort_by_key(|(_, h)| *h);
+                let to_evict = existing.len() + 1 - MAX_STORED_SIDE_BLOCKS;
+                for (ev_hash, _) in existing.into_iter().take(to_evict) {
+                    let _ = side_tbl.remove(ev_hash.as_slice());
+                    let _ = blocks.remove(ev_hash.as_slice());
+                }
+            }
+
+            headers
+                .insert(hash.as_bytes().as_slice(), hdr_bytes.as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
             blocks
                 .insert(hash.as_bytes().as_slice(), blk_bytes.as_slice())
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            side_tbl
+                .insert(hash.as_bytes().as_slice(), height)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
         }
         write_txn
@@ -489,10 +586,19 @@ impl ChainStore {
         let meta = read_txn
             .open_table(META_TABLE)
             .map_err(|e| StorageError::Db(e.to_string()))?;
-        let val = meta
+        match meta
             .get("tip_height")
-            .map_err(|e| StorageError::Db(e.to_string()))?;
-        Ok(val.map(|g| u64::from_le_bytes(g.value().try_into().unwrap())))
+            .map_err(|e| StorageError::Db(e.to_string()))?
+        {
+            Some(g) => {
+                let arr: [u8; 8] = g
+                    .value()
+                    .try_into()
+                    .map_err(|_| StorageError::Codec("corrupted tip_height length".into()))?;
+                Ok(Some(u64::from_le_bytes(arr)))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn get_mutator_set(&self) -> Result<Option<MutatorSet>, StorageError> {
@@ -537,14 +643,19 @@ impl ChainStore {
         let tbl = read_txn
             .open_table(HEIGHT_INDEX_TABLE)
             .map_err(|e| StorageError::Db(e.to_string()))?;
-        Ok(tbl
+        match tbl
             .get(height)
             .map_err(|e| StorageError::Db(e.to_string()))?
-            .map(|g| {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(g.value());
-                Hash(arr)
-            }))
+        {
+            Some(g) => {
+                let arr: [u8; 32] = g
+                    .value()
+                    .try_into()
+                    .map_err(|_| StorageError::Codec("corrupted hash length in height index".into()))?;
+                Ok(Some(Hash(arr)))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn get_header(&self, hash: &Hash) -> Result<Option<BlockHeader>, StorageError> {
@@ -588,12 +699,14 @@ impl ChainStore {
         self.get_block(&hash)
     }
 
-    /// Fetch archival stealth outputs across `[from_height ..= to_height]` (paginated by callers).
-    pub fn get_archival_outputs(
+    /// Fetch archival stealth outputs across `[from_height ..= to_height]` with a hard record cap
+    /// to prevent RPC memory exhaustion on dense full-block ranges.
+    pub fn get_archival_outputs_capped(
         &self,
         from_height: u64,
         to_height: u64,
-    ) -> Result<Vec<ArchivedStealthRecord>, StorageError> {
+        max_records: usize,
+    ) -> Result<(Vec<ArchivedStealthRecord>, u64), StorageError> {
         let read_txn = self
             .db
             .begin_read()
@@ -602,15 +715,31 @@ impl ChainStore {
             .open_table(ARCHIVAL_OUTPUTS_TABLE)
             .map_err(|e| StorageError::Db(e.to_string()))?;
         let mut results = Vec::new();
+        let mut last_included_height = from_height.saturating_sub(1);
         for item in tbl
             .range(from_height..=to_height)
             .map_err(|e| StorageError::Db(e.to_string()))?
         {
-            let (_, val) = item.map_err(|e| StorageError::Db(e.to_string()))?;
+            let (h_guard, val) = item.map_err(|e| StorageError::Db(e.to_string()))?;
+            let h = h_guard.value();
             let batch: Vec<ArchivedStealthRecord> = decode(val.value())?;
+            if !results.is_empty() && results.len() + batch.len() > max_records {
+                return Ok((results, last_included_height));
+            }
             results.extend(batch);
+            last_included_height = h;
         }
-        Ok(results)
+        Ok((results, to_height))
+    }
+
+    /// Fetch archival stealth outputs across `[from_height ..= to_height]`.
+    pub fn get_archival_outputs(
+        &self,
+        from_height: u64,
+        to_height: u64,
+    ) -> Result<Vec<ArchivedStealthRecord>, StorageError> {
+        let (res, _) = self.get_archival_outputs_capped(from_height, to_height, usize::MAX)?;
+        Ok(res)
     }
 
     /// Check a batch of candidate nullifiers locally against the disk-indexed B-tree.

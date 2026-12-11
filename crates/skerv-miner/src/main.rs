@@ -73,13 +73,20 @@ struct TemplateResponse {
 #[derive(Deserialize)]
 struct StatusPoll {
     tip_hash: String,
-    mempool_size: usize,
+    #[serde(default)]
+    eligible_mempool_size: usize,
 }
 
-fn random_nonce_offset() -> u64 {
+#[derive(Deserialize)]
+struct SubmitResponse {
+    accepted: bool,
+    outcome: Option<String>,
+}
+
+fn random_nonce_offset() -> anyhow::Result<u64> {
     let mut buf = [0u8; 8];
-    let _ = getrandom::fill(&mut buf);
-    u64::from_le_bytes(buf)
+    getrandom::fill(&mut buf).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))?;
+    Ok(u64::from_le_bytes(buf))
 }
 
 fn load_rpc_token(args: &Args) -> anyhow::Result<String> {
@@ -103,7 +110,7 @@ fn build_rpc_client(args: &Args, token: &str) -> anyhow::Result<(reqwest::Client
     );
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
-        .timeout(Duration::from_secs(10));
+        .timeout(Duration::from_secs(30));
 
     let base_url = if let Some(ref sock) = args.rpc_unix {
         #[cfg(unix)]
@@ -193,7 +200,9 @@ async fn main() -> anyhow::Result<()> {
                 continue;
             }
             Ok(r) => {
-                warn!("Template request failed ({}), retrying...", r.status());
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                warn!("Template request failed ({status}): {body}, retrying...");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -205,12 +214,20 @@ async fn main() -> anyhow::Result<()> {
         };
 
         let template = resp.block;
-        let seed_key = Hash::from_hex(&resp.seed_key_hex)?;
+        let seed_key = match Hash::from_hex(&resp.seed_key_hex) {
+            Ok(k) => k,
+            Err(e) => {
+                warn!("Malformed seed_key_hex from node ({e}), retrying...");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
         let height = template.header.height;
         let prev_hash_hex = template.header.prev_hash.to_hex();
         let template_txs = template.transactions.len();
         let target = template.header.target;
-        engine.ensure_seed(seed_key);
+        let eng_warm = Arc::clone(&engine);
+        let _ = tokio::task::spawn_blocking(move || eng_warm.ensure_seed(seed_key)).await;
 
         info!(
             height,
@@ -222,11 +239,12 @@ async fn main() -> anyhow::Result<()> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let hashes = Arc::new(AtomicU64::new(0));
         let start = Instant::now();
-        let base_nonce = random_nonce_offset();
+        let base_nonce = random_nonce_offset()?;
 
-        // Background watcher aborts stale mining immediately if:
+        // Background watcher aborts stale mining if:
         // 1. A new chain tip arrives from the network, OR
-        // 2. More transactions enter the mempool than are in the current template, OR
+        // 2. More fee-eligible transactions enter the mempool than in the current template
+        //    (uses `eligible_mempool_size`, immune to wrong-fee template-thrashing DoS!), OR
         // 3. 30 seconds elapse (keeps block timestamp fresh for ASERT & MTP-11).
         let watcher_stop = Arc::clone(&stop_flag);
         let watcher_client = client.clone();
@@ -251,9 +269,14 @@ async fn main() -> anyhow::Result<()> {
                     .send()
                     .await
                 {
+                    if r.status() == reqwest::StatusCode::UNAUTHORIZED {
+                        warn!("Watcher received 401; aborting template to reload RPC cookie");
+                        watcher_stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
                     if let Ok(st) = r.json::<StatusPoll>().await {
-                        if st.tip_hash != watcher_prev || st.mempool_size > template_txs {
-                            info!("Chain tip or mempool updated; refreshing block template");
+                        if st.tip_hash != watcher_prev || st.eligible_mempool_size > template_txs {
+                            info!("Chain tip or eligible mempool updated; refreshing block template");
                             watcher_stop.store(true, Ordering::SeqCst);
                             break;
                         }
@@ -273,7 +296,9 @@ async fn main() -> anyhow::Result<()> {
             let start_nonce = base_nonce.wrapping_add(tid as u64);
 
             handles.push(tokio::task::spawn_blocking(move || {
-                let worker = eng.create_worker(seed_key);
+                let Ok(worker) = eng.try_create_worker(seed_key) else {
+                    return None;
+                };
                 let mut nonce = start_nonce;
                 while !flag.load(Ordering::Relaxed) {
                     blk.header.nonce = nonce;
@@ -309,21 +334,56 @@ async fn main() -> anyhow::Result<()> {
                 "Found valid PoW solution, submitting block"
             );
 
-            match client
-                .post(format!("{rpc_base}/submit_block"))
-                .json(&blk)
-                .send()
-                .await
-            {
-                Ok(submit) if submit.status().is_success() => {
-                    mined_blocks += 1;
-                    info!(height, total_mined = mined_blocks, "Block accepted by node");
-                }
-                Ok(submit) => {
-                    warn!("Block rejected ({}): {}", submit.status(), submit.text().await.unwrap_or_default());
-                }
-                Err(e) => {
-                    warn!("Failed to submit block to node ({e}), continuing...");
+            // Retry submit once after reloading `.rpc_cookie` on 401 so mined blocks are NEVER lost on node restart!
+            for attempt in 0..2 {
+                match client
+                    .post(format!("{rpc_base}/submit_block"))
+                    .json(&blk)
+                    .send()
+                    .await
+                {
+                    Ok(submit) if submit.status().is_success() => {
+                        let parsed = submit.json::<SubmitResponse>().await.ok();
+                        if parsed.as_ref().map(|p| p.accepted).unwrap_or(false) {
+                            mined_blocks += 1;
+                            info!(
+                                height,
+                                total_mined = mined_blocks,
+                                outcome = ?parsed.and_then(|p| p.outcome),
+                                "Block accepted by node"
+                            );
+                        } else {
+                            warn!("Block not accepted into chain: {:?}", parsed.and_then(|p| p.outcome));
+                        }
+                        break;
+                    }
+                    Ok(submit)
+                        if submit.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 =>
+                    {
+                        warn!("Submit returned 401; reloading RPC cookie and retrying submission...");
+                        if let Ok(new_tok) = load_rpc_token(&args) {
+                            if let Ok((new_client, new_base)) = build_rpc_client(&args, &new_tok) {
+                                token = new_tok;
+                                let _ = &token;
+                                client = new_client;
+                                rpc_base = new_base;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    Ok(submit) => {
+                        warn!(
+                            "Block rejected ({}): {}",
+                            submit.status(),
+                            submit.text().await.unwrap_or_default()
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("Failed to submit block to node ({e}), continuing...");
+                        break;
+                    }
                 }
             }
         }

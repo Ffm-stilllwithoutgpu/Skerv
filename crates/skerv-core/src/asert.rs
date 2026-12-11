@@ -91,24 +91,20 @@ pub fn compute_next_target(
     // Use 128-bit safe scaling to avoid overflow when anchor.target is large.
     let mut next_target: u128 = mul_div_65536(anchor.target, factor);
 
-    // Apply integer power-of-2 shift
-    if shifts < 0 {
+    // Apply integer power-of-2 shift (bounds-check on full i128 BEFORE casting to u32!)
+    if shifts <= -128 {
+        next_target = MIN_TARGET;
+    } else if shifts < 0 {
         let rshift = (-shifts) as u32;
-        if rshift >= 128 {
-            next_target = MIN_TARGET;
-        } else {
-            next_target >>= rshift;
-        }
+        next_target >>= rshift;
+    } else if shifts >= 128 {
+        next_target = max_target;
     } else if shifts > 0 {
         let lshift = shifts as u32;
-        if lshift >= 128 {
-            next_target = max_target;
-        } else {
-            let shifted = next_target.checked_shl(lshift);
-            match shifted {
-                Some(v) if (v >> lshift) == next_target => next_target = v,
-                _ => next_target = max_target,
-            }
+        let shifted = next_target.checked_shl(lshift);
+        match shifted {
+            Some(v) if (v >> lshift) == next_target => next_target = v,
+            _ => next_target = max_target,
         }
     }
 

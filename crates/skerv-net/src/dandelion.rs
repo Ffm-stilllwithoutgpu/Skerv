@@ -76,18 +76,34 @@ impl DandelionRouter {
         }
     }
 
-    /// Route an incoming or locally created transaction through Dandelion++.
-    /// - Locally created transactions ALWAYS start in Stem phase (if a stem peer exists).
-    /// - Relayed stem transactions continue in Stem with 90% probability, or transition to Fluff (10%).
+    /// Route an incoming or locally created transaction through Dandelion++ without breaking
+    /// epoch graph stability when `exclude` matches the active epoch stem relay.
     pub fn route_tx(
         &mut self,
         tx: Transaction,
         is_local: bool,
-        outbound_peers: &[PeerId],
+        all_outbound_peers: &[PeerId],
     ) -> DandelionAction {
-        self.refresh_stem_relay(outbound_peers);
+        self.route_tx_excluding(tx, is_local, all_outbound_peers, None)
+    }
 
-        let Some(relay_peer) = self.stem_relay else {
+    pub fn route_tx_excluding(
+        &mut self,
+        tx: Transaction,
+        is_local: bool,
+        all_outbound_peers: &[PeerId],
+        exclude: Option<PeerId>,
+    ) -> DandelionAction {
+        self.refresh_stem_relay(all_outbound_peers);
+
+        let relay_peer = match self.stem_relay {
+            Some(p) if Some(p) != exclude => Some(p),
+            _ => all_outbound_peers
+                .iter()
+                .copied()
+                .find(|p| Some(*p) != exclude),
+        };
+        let Some(relay_peer) = relay_peer else {
             return DandelionAction::BroadcastFluff { tx };
         };
 
@@ -97,7 +113,19 @@ impl DandelionRouter {
         if keep_stem {
             let embargo_secs = rng.random_range(EMBARGO_MIN_SECS..=EMBARGO_MAX_SECS);
             let txid = tx.txid();
-            if self.embargo_pool.len() < MAX_EMBARGO_POOL && !self.embargo_pool.contains_key(&txid) {
+            // Always prioritize local originated txs so remote stem floods can never starve local embargoes
+            if self.embargo_pool.len() >= MAX_EMBARGO_POOL && is_local {
+                if let Some(oldest) = self
+                    .embargo_pool
+                    .iter()
+                    .min_by_key(|(_, e)| e.embargo_deadline)
+                    .map(|(k, _)| *k)
+                {
+                    self.embargo_pool.remove(&oldest);
+                }
+            }
+            if self.embargo_pool.len() < MAX_EMBARGO_POOL && !self.embargo_pool.contains_key(&txid)
+            {
                 self.embargo_pool.insert(
                     txid,
                     StemEntry {

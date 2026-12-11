@@ -99,10 +99,14 @@ pub fn zk_note_commitment(
     zk_h2(zk_h2(meta, owner_pk), randomness)
 }
 
-/// Compute the deterministic anti-double-spend nullifier for a real input note:
-/// `hdword(hdword(DOM_NULLIFIER, commit), spend_secret)`.
-pub fn zk_real_nullifier(commit: Word, spend_secret: Word) -> Word {
-    zk_h2(zk_h2(word_from_u64s(DOM_NULLIFIER), commit), spend_secret)
+/// Compute the deterministic anti-double-spend nullifier for a real input note,
+/// bound to `aocl_leaf_index` to eliminate Faerie Gold duplicate-commitment burns:
+/// `hdword(hdword(DOM_NULLIFIER, hdword(commit, [leaf_lo, leaf_hi, 0, 0])), spend_secret)`.
+pub fn zk_real_nullifier(commit: Word, leaf_index: u64, spend_secret: Word) -> Word {
+    let (l_lo, l_hi) = split_u64(leaf_index);
+    let leaf_w = word_from_u64s([l_lo, l_hi, 0, 0]);
+    let bound_commit = zk_h2(commit, leaf_w);
+    zk_h2(zk_h2(word_from_u64s(DOM_NULLIFIER), bound_commit), spend_secret)
 }
 
 /// Compute a cryptographically indistinguishable nullifier for a zero-value dummy input:
