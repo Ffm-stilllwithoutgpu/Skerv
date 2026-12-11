@@ -144,7 +144,7 @@ fn combine_kem_secrets(
     // Outer XChaCha20-Poly1305 key via BLAKE3
     let k_xchacha20 = *Hash::blake3_domain(b"SKERV_XCHACHA20_KEY_V3", &master).as_bytes();
 
-    // View tag bound to BOTH ML-KEM-1024 + HQC-256 + BOTH SHA3-512 & BLAKE3
+    // View tag bound to ML-KEM-1024 + BOTH SHA3-512 & BLAKE3
     let vt_b3 = Hash::blake3_domain(b"SKERV_VIEW_TAG_V3", &master).as_bytes()[0];
     let view_tag = vt_b3 ^ aes_out[44];
 
@@ -603,7 +603,7 @@ impl StealthWalletKeys {
         }
     }
 
-    /// Build a pre-expanded high-speed batch scanner (expands ML-KEM-1024 + HQC-256 keys once).
+    /// Build a pre-expanded high-speed batch scanner (expands ML-KEM-1024 keys once).
     pub fn scanner(&self) -> StealthScanner {
         self.view_keys().scanner()
     }
@@ -623,7 +623,7 @@ impl StealthWalletKeys {
         self.view_keys().public_address()
     }
 
-    /// Scan a stealth output using Hybrid ML-KEM-1024 + HQC-256 + Cascaded Dual-AEAD.
+    /// Scan a stealth output using ML-KEM-1024 + Cascaded Dual-AEAD.
     pub fn try_scan_output(
         &self,
         output: &StealthOutputData,

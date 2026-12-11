@@ -1,7 +1,7 @@
 //! `skrv-miner` — Production CPU-Only RandomX Miner for Skerv (SKRV).
 //!
 //! Features:
-//! - Upstream C++ RandomX (`Fast` 2.1 GiB dataset mode by default; `--light` 256 MiB option).
+//! - Upstream C++ RandomX (`Light` 256 MiB mode by default; `--fast` 2.1 GiB dataset option).
 //! - Cryptographically randomized starting nonces (prevents duplicate work across miners).
 //! - Authenticated RPC (`--rpc-cookie` / `--rpc-token` / `SKERV_RPC_TOKEN`) AND
 //!   zero-TCP Unix Domain Socket support (`--rpc-unix`).
@@ -68,6 +68,8 @@ struct Args {
 struct TemplateResponse {
     block: Block,
     seed_key_hex: String,
+    #[serde(default)]
+    eligible_mempool_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +227,9 @@ async fn main() -> anyhow::Result<()> {
         let height = template.header.height;
         let prev_hash_hex = template.header.prev_hash.to_hex();
         let template_txs = template.transactions.len();
+        let baseline_eligible = resp.eligible_mempool_size.max(template_txs);
+        let template_has_room = resp.eligible_mempool_size <= template_txs
+            && template.serialized_size().saturating_add(131_072) < skerv_core::MAX_BLOCK_SIZE;
         let target = template.header.target;
         let eng_warm = Arc::clone(&engine);
         let _ = tokio::task::spawn_blocking(move || eng_warm.ensure_seed(seed_key)).await;
@@ -275,7 +280,10 @@ async fn main() -> anyhow::Result<()> {
                         break;
                     }
                     if let Ok(st) = r.json::<StatusPoll>().await {
-                        if st.tip_hash != watcher_prev || st.eligible_mempool_size > template_txs {
+                        let tip_changed = st.tip_hash != watcher_prev;
+                        let new_eligible_tx =
+                            template_has_room && st.eligible_mempool_size > baseline_eligible;
+                        if tip_changed || new_eligible_tx {
                             info!("Chain tip or eligible mempool updated; refreshing block template");
                             watcher_stop.store(true, Ordering::SeqCst);
                             break;

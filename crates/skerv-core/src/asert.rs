@@ -151,7 +151,7 @@ mod tests {
             parent_timestamp: 1_700_000_000,
             target: 1_000_000_000_000_u128,
         };
-        // Exactly 1 half-life (43,200s) slower than schedule -> target doubles
+        // Exactly 1 half-life (ASERT_HALF_LIFE_SECS) slower than schedule -> target doubles
         let slower = compute_next_target(
             &anchor,
             0,

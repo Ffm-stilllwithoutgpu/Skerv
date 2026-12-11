@@ -1,5 +1,9 @@
 //! Immutable Skerv (SKRV) protocol constants.
 
+/// Protocol & RPC compatibility versions (exposed via `/status`).
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const RPC_VERSION: u32 = 1;
+
 /// Official currency name.
 pub const CURRENCY_NAME: &str = "Skerv";
 /// Official ticker symbol.
@@ -25,7 +29,7 @@ pub const EXACT_MAX_SUPPLY: u64 = 2_099_999_986_350_000; // 20,999,999.86350000 
 pub const ACTIVE_EMISSION_ERAS: u64 = 30;
 
 /// Uniform dynamic fee constants.
-pub const FEE_FLOOR: u64 = 50_000; // 0.0005 SKRV
+pub const FEE_FLOOR: u64 = 1_000; // 0.00001 SKRV
 pub const TARGET_BLOCK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
 pub const FEE_SMOOTHING_WINDOW: usize = 100; // 100-slot FIFO ring buffer

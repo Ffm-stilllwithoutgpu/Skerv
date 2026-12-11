@@ -1,12 +1,12 @@
 //! `libp2p` Dual-Transport Swarm with NIST Level 5 Post-Quantum Stem Encryption:
 //! - Clearnet fast path: QUIC (UDP, encrypted, multiplexed)
 //! - Tor / I2P compatible path: TCP + Noise + Yamux over RFC 1928 SOCKS5 (`--proxy` / `--tor`)
-//! - **Hybrid Dual-Family Post-Quantum P2P Stem Envelope (`ML-KEM-1024 + HQC-256` +
+//! - **Post-Quantum P2P Stem Envelope (`ML-KEM-1024` +
 //!   Cascaded `AES-256-GCM-SIV + XChaCha20-Poly1305`)**:
-//!   Every node generates ephemeral NIST Level 5 `ML-KEM-1024` (Lattices) AND `HQC-256`
-//!   (Codes) keypairs on startup, exchanges hybrid keys on connect, and encrypts Dandelion++
-//!   Stem relays inside a 4-primitive envelope — defeating "Harvest Now, Decrypt Later"
-//!   even if classical Noise/X25519 AND one entire PQ family were broken!
+//!   Every node generates an ephemeral NIST Level 5 `ML-KEM-1024` keypair on startup,
+//!   exchanges public keys on connect, and encrypts Dandelion++ Stem relays inside an
+//!   independent PQ envelope — defeating "Harvest Now, Decrypt Later" even if classical
+//!   Noise/X25519 were broken!
 //! - **Bitcoin-Core-style Peer Misbehavior Scoring & 24-Hour Auto-Ban** + strict inbound/outbound caps.
 
 use crate::anti_eclipse::{

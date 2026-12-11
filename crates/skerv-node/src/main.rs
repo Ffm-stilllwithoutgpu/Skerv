@@ -3,7 +3,7 @@
 //! Security & Consensus Guarantees:
 //! - Full consensus validation (upstream C++ RandomX PoW with 2-epoch LRU cache, integer
 //!   Absolute ASERT, MTP-11, uniform dynamic fee, 100-slot FIFO fee buffer, Depth-40 AOCL
-//!   Mutator Set with 64-block anchor window, cryptographic coinbase commitment verification,
+//!   Mutator Set with 16-block anchor window, cryptographic coinbase commitment verification,
 //!   CVE-2012-2459-proof Merkle root, strict constant-shape 2-in/2-out ML-KEM-1024 tx
 //!   verification, and full-soundness Miden VM BLAKE3-256 FRI ZK-STARK).
 //! - Headers-First Initial Block Download (IBD) with header PoW/target pre-validation and
@@ -30,7 +30,8 @@ use skerv_core::{
     NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH, DEFAULT_P2P_PORT,
     DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA,
     MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE, MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE,
-    MIN_TARGET, MTP_WINDOW, PRUNED_RETAIN_BLOCKS, TESTNET_P2P_PORT, TESTNET_RPC_PORT,
+    MIN_OUTPUT_UNLOCK_OFFSET, MIN_TARGET, MTP_WINDOW, PROTOCOL_VERSION, PRUNED_RETAIN_BLOCKS,
+    RPC_VERSION, TESTNET_P2P_PORT, TESTNET_RPC_PORT,
 };
 use skerv_crypto::{
     hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
@@ -356,7 +357,11 @@ impl ChainState {
 
     fn eligible_mempool_count(&self) -> usize {
         let req_fee = self.next_uniform_fee();
-        self.mempool.values().filter(|tx| tx.fee == req_fee).count()
+        let max_fee = req_fee.saturating_mul(2);
+        self.mempool
+            .values()
+            .filter(|tx| tx.fee >= req_fee && tx.fee <= max_fee)
+            .count()
     }
 
     fn rebuild_mempool_index(&mut self) {
@@ -418,10 +423,11 @@ impl ChainState {
             ));
         }
         if let Some(req_fee) = expected_fee {
-            if tx.fee != req_fee {
+            let max_fee = req_fee.saturating_mul(2);
+            if tx.fee < req_fee || tx.fee > max_fee {
                 return Err(format!(
-                    "uniform fee mismatch: tx pays {}, block requires {}",
-                    tx.fee, req_fee
+                    "fee out of consensus band: tx pays {}, block requires [{req_fee}, {max_fee}]",
+                    tx.fee
                 ));
             }
         }
@@ -509,7 +515,9 @@ impl ChainState {
                 || self.mempool_bytes + tx_bytes > MAX_MEMPOOL_BYTES
             {
                 let next_fee = self.next_uniform_fee();
-                self.mempool.retain(|_, existing| existing.fee == next_fee);
+                let max_fee = next_fee.saturating_mul(2);
+                self.mempool
+                    .retain(|_, existing| existing.fee >= next_fee && existing.fee <= max_fee);
                 self.rebuild_mempool_index();
             }
             if self.mempool.len() >= MAX_MEMPOOL_TXS
@@ -551,8 +559,9 @@ impl ChainState {
         let mut temp_ms = self.mutator_set.clone();
         let mut block_spent_nfs: HashSet<Hash> = HashSet::new();
 
+        let max_fee = uniform_fee.saturating_mul(2);
         for tx in self.mempool.values() {
-            if tx.fee != uniform_fee {
+            if tx.fee < uniform_fee || tx.fee > max_fee {
                 continue;
             }
             let sz = tx.serialized_size();
@@ -1238,6 +1247,8 @@ async fn rpc_security_middleware(
 
 #[derive(Serialize)]
 struct StatusResponse {
+    protocol_version: u32,
+    rpc_version: u32,
     peer_id: String,
     network: String,
     mode: String,
@@ -1246,6 +1257,8 @@ struct StatusResponse {
     cumulative_work: String,
     target: String,
     uniform_fee: u64,
+    fee_floor: u64,
+    min_output_unlock_offset: u64,
     mutator_set_root: String,
     aocl_root: String,
     mempool_size: usize,
@@ -1262,6 +1275,7 @@ struct TemplateRequest {
 struct TemplateResponse {
     block: Block,
     seed_key_hex: String,
+    eligible_mempool_size: usize,
 }
 
 #[derive(Deserialize)]
@@ -1278,6 +1292,8 @@ struct ArchivalQuery {
 async fn rpc_status(State(app): State<Arc<AppState>>) -> Json<StatusResponse> {
     let chain = app.read_chain();
     Json(StatusResponse {
+        protocol_version: PROTOCOL_VERSION,
+        rpc_version: RPC_VERSION,
         peer_id: app.peer_id.to_string(),
         network: format!("{:?}", chain.network),
         mode: format!("{:?}", chain.store.mode()),
@@ -1286,6 +1302,8 @@ async fn rpc_status(State(app): State<Arc<AppState>>) -> Json<StatusResponse> {
         cumulative_work: chain.tip_header.cumulative_work.to_string(),
         target: format!("{:032x}", chain.tip_header.target),
         uniform_fee: chain.next_uniform_fee(),
+        fee_floor: FEE_FLOOR,
+        min_output_unlock_offset: MIN_OUTPUT_UNLOCK_OFFSET,
         mutator_set_root: chain.mutator_set.root().to_hex(),
         aocl_root: chain.mutator_set.aocl_root().to_hex(),
         mempool_size: chain.mempool.len(),
@@ -1302,9 +1320,11 @@ async fn rpc_get_block_template(
     let (block, seed_key) = chain
         .build_block_template(&req.miner_address)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let eligible_mempool_size = chain.eligible_mempool_count();
     Ok(Json(TemplateResponse {
         block,
         seed_key_hex: seed_key.to_hex(),
+        eligible_mempool_size,
     }))
 }
 

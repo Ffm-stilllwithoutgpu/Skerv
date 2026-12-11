@@ -5,7 +5,7 @@
 //!   ever revealing leaf indices to remote nodes.
 //! - **Zero-Saturation Nullifier Accumulator (`NullifierAcc`)**: O(1) constant-size commitment
 //!   paired with an unbounded, zero-false-positive disk-indexed `redb` nullifier B-tree table.
-//! - **64-block Anchor Window**: keeps mempool transactions valid across new blocks.
+//! - **16-block Anchor Window**: keeps mempool transactions valid across new blocks (~32 min).
 
 use crate::zk_primitives::{
     bytes_to_canonical_word, hash_to_word, word_to_hash, zk_dummy_nullifier, zk_merkle_merge,
@@ -273,7 +273,7 @@ impl NullifierAcc {
     }
 }
 
-/// Sliding 64-block anchor window of canonical Depth-40 `AoclFrontier` roots so mempool
+/// Sliding 16-block anchor window of canonical Depth-40 `AoclFrontier` roots so mempool
 /// transactions remain valid across new blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorWindow {
@@ -314,7 +314,7 @@ impl AnchorWindow {
 /// Constant-memory (`~4.8 KB` FOREVER!) Mutator Set consensus state combining:
 /// - Depth-40 `AoclFrontier` (1,280 bytes)
 /// - `NullifierAcc` rolling commitment (40 bytes)
-/// - 64-block `AnchorWindow` (~2.5 KB)
+/// - 16-block `AnchorWindow` (~640 bytes)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutatorSet {
     pub aocl: AoclFrontier,
@@ -344,7 +344,7 @@ impl MutatorSet {
         self.aocl.root()
     }
 
-    /// Validate that `(anchor_height, anchor_root)` is in the 64-block anchor window,
+    /// Validate that `(anchor_height, anchor_root)` is in the 16-block anchor window,
     /// `record` has canonical format, and `is_spent(nullifier)` is false.
     pub fn verify_removal_with_anchor<F>(
         &self,
@@ -374,7 +374,7 @@ impl MutatorSet {
         self.nullifiers.record_spent(record)
     }
 
-    /// Finalize a block at `height`, recording the new Depth-40 AOCL root in the 64-block
+    /// Finalize a block at `height`, recording the new Depth-40 AOCL root in the 16-block
     /// anchor window and returning the combined Mutator Set state root for `BlockHeader`.
     pub fn commit_block_root(&mut self, height: u64) -> Hash {
         let aocl_r = self.aocl.root();

@@ -202,7 +202,7 @@ pub struct TxInputData {
 pub struct Transaction {
     /// Protocol version (v1).
     pub version: u16,
-    /// Mutator Set root anchor from any of the last 64 blocks.
+    /// Mutator Set root anchor from any of the last 16 blocks.
     pub anchor_root: Hash,
     /// Block height at which the anchor root was valid.
     pub anchor_height: u64,

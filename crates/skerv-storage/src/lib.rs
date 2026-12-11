@@ -1,8 +1,8 @@
 //! `redb`-backed eternal O(1)-RAM persistent blockchain storage:
-//! - `Pruned` mode (default): O(1)-RAM Depth-40 Frontier + disk-indexed Nullifier B-tree +
+//! - `Pruned` mode: O(1)-RAM Depth-40 Frontier + disk-indexed Nullifier B-tree +
 //!   headers + last 2,048 full blocks.
-//! - `Archival` mode: Retains all historical ML-KEM-1024 ciphertexts & 1-byte View Tags
-//!   indefinitely for seed-phrase wallet recovery, while pruning historical STARK proofs.
+//! - `Archival` mode (default): Retains full unpruned blocks for eternal IBD plus historical
+//!   ML-KEM-1024 ciphertexts & 1-byte View Tags indefinitely for seed-phrase wallet recovery.
 //! - `NULLIFIERS_TABLE`: disk-indexed B-tree (`nullifier[32] -> block_height`) with 0% false
 //!   positives and zero RAM saturation across billions of transactions over centuries.
 //! - `BLOCK_NULLIFIERS_TABLE`: tracks nullifiers spent at each canonical height for O(reorg_txs)
@@ -35,6 +35,9 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
 /// Hard upper bound on non-canonical side blocks retained on disk (anti-disk-exhaustion DoS).
 pub const MAX_STORED_SIDE_BLOCKS: usize = 256;
+
+/// Persistent `redb` schema version stored in `META_TABLE["schema_version"]` for safe future compatibility.
+pub const DB_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -96,9 +99,31 @@ impl ChainStore {
             write_txn
                 .open_table(SIDE_BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            write_txn
+            let mut meta = write_txn
                 .open_table(META_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+            let existing_schema = meta
+                .get("schema_version")
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .map(|g| g.value().to_vec());
+            match existing_schema {
+                Some(bytes) => {
+                    let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+                        StorageError::Db("corrupted database schema_version metadata".into())
+                    })?;
+                    let found = u32::from_le_bytes(arr);
+                    if found != DB_SCHEMA_VERSION {
+                        return Err(StorageError::Db(format!(
+                            "incompatible database schema version {found} (expected {DB_SCHEMA_VERSION})"
+                        )));
+                    }
+                }
+                None => {
+                    let v_bytes = DB_SCHEMA_VERSION.to_le_bytes();
+                    meta.insert("schema_version", v_bytes.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
         }
         write_txn
             .commit()
@@ -108,6 +133,29 @@ impl ChainStore {
 
     pub fn mode(&self) -> NodeMode {
         self.mode
+    }
+
+    pub fn schema_version(&self) -> Result<u32, StorageError> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        let meta = read_txn
+            .open_table(META_TABLE)
+            .map_err(|e| StorageError::Db(e.to_string()))?;
+        match meta
+            .get("schema_version")
+            .map_err(|e| StorageError::Db(e.to_string()))?
+        {
+            Some(g) => {
+                let arr: [u8; 4] = g
+                    .value()
+                    .try_into()
+                    .map_err(|_| StorageError::Codec("corrupted schema_version length".into()))?;
+                Ok(u32::from_le_bytes(arr))
+            }
+            None => Err(StorageError::Db("missing schema_version metadata".into())),
+        }
     }
 
     /// O(log N) disk-indexed nullifier lookup (zero RAM growth over centuries).
@@ -841,7 +889,7 @@ mod tests {
                 },
             ],
             outputs: [out0.clone(), out1],
-            fee: 50_000,
+            fee: skerv_core::FEE_FLOOR,
             stark_proof: vec![0xAA; 65_000],
         });
 
@@ -911,7 +959,7 @@ mod tests {
                 },
             ],
             outputs: [out0.clone(), out1.clone()],
-            fee: 50_000,
+            fee: skerv_core::FEE_FLOOR,
             stark_proof: vec![],
         });
         let mut ms1a = ms0.clone();
@@ -942,7 +990,7 @@ mod tests {
                 },
             ],
             outputs: [out0, out1],
-            fee: 50_000,
+            fee: skerv_core::FEE_FLOOR,
             stark_proof: vec![],
         });
         let mut ms1b = ms0.clone();
@@ -982,6 +1030,32 @@ mod tests {
         // Orphaned nf_a cleanly rolled back; winning nf_b cleanly committed!
         assert!(!store.is_nullifier_spent(&nf_a).unwrap());
         assert!(store.is_nullifier_spent(&nf_b).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_db_schema_version_enforced() {
+        let dir = std::env::temp_dir().join(format!("skerv_test_schema_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("chain.redb");
+
+        {
+            let store = ChainStore::open(&db_path, NodeMode::Archival).unwrap();
+            assert_eq!(store.schema_version().unwrap(), DB_SCHEMA_VERSION);
+            // Simulate a future incompatible schema version written into META_TABLE
+            let wt = store.db.begin_write().unwrap();
+            {
+                let mut meta = wt.open_table(META_TABLE).unwrap();
+                let future_v = 99u32.to_le_bytes();
+                meta.insert("schema_version", future_v.as_slice()).unwrap();
+            }
+            wt.commit().unwrap();
+        }
+
+        let err = ChainStore::open(&db_path, NodeMode::Archival).err().unwrap();
+        assert!(err.to_string().contains("incompatible database schema version"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

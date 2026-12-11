@@ -3,6 +3,10 @@
 *.pdb
 *.db
 *.redb
+*.cache
+*.tmp
 peers.dat
 wallet.dat
+.rpc_cookie
+skerv-data/
 .DS_Store

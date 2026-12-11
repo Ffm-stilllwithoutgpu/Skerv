@@ -52,7 +52,7 @@ pub fn exact_total_supply() -> u64 {
 ///
 /// - Target block size: 2 MiB (max 4 MiB).
 /// - Adjusts up to +/- 12.5% (`1/8`) per block proportionally to size deviation.
-/// - Never drops below `FEE_FLOOR` (`50,000` atomic units = `0.0005 SKRV`).
+/// - Never drops below `FEE_FLOOR` (`1,000` atomic units = `0.00001 SKRV`).
 pub fn compute_next_uniform_fee(prev_fee: u64, prev_block_size: usize) -> u64 {
     let base = prev_fee.max(FEE_FLOOR) as u128;
     let target = TARGET_BLOCK_SIZE as u128;
@@ -180,6 +180,11 @@ mod tests {
     fn test_uniform_dynamic_fee_bounds() {
         // Empty block never goes below fee floor
         assert_eq!(compute_next_uniform_fee(FEE_FLOOR, 0), FEE_FLOOR);
+        // Full 4 MiB block at FEE_FLOOR (1,000) increases by 12.5% -> 1,125
+        assert_eq!(
+            compute_next_uniform_fee(FEE_FLOOR, MAX_BLOCK_SIZE),
+            FEE_FLOOR + FEE_FLOOR / 8
+        );
         // Full 4 MiB block increases by exactly 12.5%
         assert_eq!(
             compute_next_uniform_fee(80_000, MAX_BLOCK_SIZE),

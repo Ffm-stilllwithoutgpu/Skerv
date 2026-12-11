@@ -6,12 +6,12 @@ use crate::types::{Block, BlockHeader, CoinbaseTx, Hash, Network, U256};
 
 /// Genesis headline commitment proving no secret pre-mine prior to launch date.
 pub const MAINNET_GENESIS_MESSAGE: &[u8] =
-    b"SKERV MAINNET GENESIS - 2026-12-10 - Zero pre-mine, post-quantum pure PoW";
+    b"SKERV MAINNET GENESIS - 2026-12-11 - Zero pre-mine, post-quantum pure PoW";
 pub const TESTNET_GENESIS_MESSAGE: &[u8] =
-    b"SKERV TESTNET GENESIS - 2026-12-10 - Integration & audit network";
+    b"SKERV TESTNET GENESIS - 2026-12-11 - Integration & audit network";
 
-pub const MAINNET_GENESIS_TIMESTAMP: i64 = 1_796_932_800; // 2026-12-10 20:00:00 UTC
-pub const TESTNET_GENESIS_TIMESTAMP: i64 = 1_796_932_800;
+pub const MAINNET_GENESIS_TIMESTAMP: i64 = 1_796_980_800; // 2026-12-11 09:20:00 UTC
+pub const TESTNET_GENESIS_TIMESTAMP: i64 = 1_796_980_800;
 
 /// Construct the canonical Genesis block for the chosen network.
 pub fn genesis_block(network: Network) -> Block {

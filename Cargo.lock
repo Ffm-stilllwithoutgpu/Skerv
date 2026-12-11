@@ -5555,11 +5555,12 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skerv-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm-siv",
  "anyhow",
  "argon2",
+ "bincode",
  "bip39",
  "blake3",
  "chacha20poly1305",
@@ -5580,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -5591,7 +5592,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-crypto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm-siv",
  "bincode",
@@ -5613,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-miner"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5630,7 +5631,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes-gcm-siv",
  "bincode",
@@ -5654,7 +5655,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-node"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5676,7 +5677,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-pow"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "randomx-rs",
@@ -5686,7 +5687,7 @@ dependencies = [
 
 [[package]]
 name = "skerv-storage"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bincode",
  "redb",

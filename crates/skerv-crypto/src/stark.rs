@@ -750,7 +750,7 @@ mod tests {
             .create_stealth_output(700_000, anchor_height + MIN_OUTPUT_UNLOCK_OFFSET)
             .unwrap();
         let (out1, note1, pk1) = alice_addr
-            .create_stealth_output(250_000, anchor_height + MIN_OUTPUT_UNLOCK_OFFSET)
+            .create_stealth_output(1_000_000 - 700_000 - FEE_FLOOR, anchor_height + MIN_OUTPUT_UNLOCK_OFFSET)
             .unwrap();
         let outputs_payload_hash =
             Transaction::compute_outputs_payload_hash(&[out0.clone(), out1.clone()]);
