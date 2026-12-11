@@ -13,5 +13,5 @@ pub use genesis::genesis_block;
 pub use monetary::{block_subsidy, compute_next_uniform_fee, exact_total_supply, FeeRingBuffer};
 pub use types::{
     Block, BlockHeader, CoinbaseTx, Hash, Network, NodeMode, RemovalRecordData,
-    StealthOutputData, Transaction, TxInputData, U256,
+    StealthOutputData, Transaction, TxInputData, ZkDigest, U256,
 };

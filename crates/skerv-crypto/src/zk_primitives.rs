@@ -1,136 +1,118 @@
-//! Canonical field/word conversions and in-circuit cryptographic hash primitives
-//! shared across stealth addresses, the Depth-40 Append-Only Commitment List (AOCL) tree,
-//! and the Miden VM transaction STARK program (`SKERV_TX_PROGRAM`).
+//! Canonical Goldilocks field / Tip5 digest conversions and in-circuit hash primitives
+//! shared across stealth addresses, the Depth-31 Append-Only Commitment List (AOCL) tree,
+//! and the Triton VM transaction STARK program (`SKERV_TX_PROGRAM`).
 
-use miden_crypto::hash::eidos::Eidos;
-use miden_vm::{processor::Felt, Word};
-use skerv_core::Hash;
+use skerv_core::{Hash, ZkDigest};
+use triton_vm::prelude::{BFieldElement, Digest, Tip5};
 
-/// Depth of the Append-Only Commitment List (AOCL) Merkle tree (`2^40` leaves).
-pub const AOCL_TREE_DEPTH: u8 = 40;
+/// Depth of the Append-Only Commitment List (AOCL) Tip5 Merkle tree (`2^31` leaves).
+/// Matches Triton VM's native `u32` `merkle_step` node indexing (`node_index = 2^31 + leaf_index`).
+pub const AOCL_TREE_DEPTH: u8 = 31;
 
-/// Domain separators inside the Miden VM transaction circuit.
-pub const DOM_SPEND_ROOT: [u64; 4] = [1, 0, 0, 0];
-pub const DOM_NULLIFIER: [u64; 4] = [3, 0, 0, 0];
-pub const DOM_DUMMY_NULL: [u64; 4] = [4, 0, 0, 0];
+/// Domain separators inside the Triton VM transaction circuit.
+pub const DOM_SPEND_ROOT: [u64; 5] = [1, 0, 0, 0, 0];
+pub const DOM_NULLIFIER: [u64; 5] = [3, 0, 0, 0, 0];
+pub const DOM_DUMMY_NULL: [u64; 5] = [4, 0, 0, 0, 0];
 
-/// Construct a Miden `Word` from 4 canonical u64 values (`< Goldilocks modulus`).
+/// Construct a Tip5 `Digest` from 5 canonical `u64` values (`< BFieldElement::P`).
 #[inline]
-pub fn word_from_u64s(vals: [u64; 4]) -> Word {
-    Word::new([
-        Felt::new_unchecked(vals[0]),
-        Felt::new_unchecked(vals[1]),
-        Felt::new_unchecked(vals[2]),
-        Felt::new_unchecked(vals[3]),
-    ])
+pub fn digest_from_u64s(vals: [u64; 5]) -> Digest {
+    Digest::new(vals.map(BFieldElement::new))
 }
 
-/// Convert a 32-byte secret/blinding value into a canonical Miden `Word` (252 bits of
-/// cryptographic entropy — masks the MSB of each 64-bit limb so every limb is strictly
-/// `< 2^63 < Goldilocks prime`, guaranteeing a 100% lossless bijection with `word_to_hash`).
-pub fn bytes_to_canonical_word(bytes: &[u8; 32]) -> Word {
-    let mut vals = [0u64; 4];
-    for i in 0..4 {
+/// Convert a Tip5 `Digest` into its canonical `ZkDigest` (`[u64; 5]`).
+#[inline]
+pub fn digest_to_zk(d: Digest) -> ZkDigest {
+    ZkDigest(d.values().map(|e| e.value()))
+}
+
+/// Strict canonical conversion from `ZkDigest` (`[u64; 5]`) to a Tip5 `Digest`.
+/// Rejects any limb `>= BFieldElement::P` to prevent field-representation malleability.
+#[inline]
+pub fn zk_to_digest(z: &ZkDigest) -> Option<Digest> {
+    let mut elems = [BFieldElement::new(0); 5];
+    for i in 0..5 {
+        if z.0[i] >= BFieldElement::P {
+            return None;
+        }
+        elems[i] = BFieldElement::new(z.0[i]);
+    }
+    Some(Digest::new(elems))
+}
+
+/// Convert 40 random/derived bytes into a canonical Tip5 `Digest` (315 bits of entropy:
+/// masks the MSB of each 64-bit limb so every limb is strictly `< 2^63 < BFieldElement::P`,
+/// guaranteeing a lossless bijection with `digest_to_zk`).
+pub fn bytes40_to_canonical_digest(bytes: &[u8; 40]) -> Digest {
+    let mut vals = [0u64; 5];
+    for (i, val) in vals.iter_mut().enumerate() {
         let raw = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
-        vals[i] = raw & 0x7FFF_FFFF_FFFF_FFFF;
+        *val = raw & 0x7FFF_FFFF_FFFF_FFFF;
     }
-    word_from_u64s(vals)
+    digest_from_u64s(vals)
 }
 
-/// Canonical serialization of a Miden `Word` (4 Goldilocks elements) to a 32-byte `Hash`.
-pub fn word_to_hash(w: Word) -> Hash {
-    let mut out = [0u8; 32];
-    for i in 0..4 {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&w[i].as_canonical_u64().to_le_bytes());
+/// Convenience wrapper returning a canonical `ZkDigest` from 40 bytes.
+pub fn bytes40_to_canonical_zk(bytes: &[u8; 40]) -> ZkDigest {
+    digest_to_zk(bytes40_to_canonical_digest(bytes))
+}
+
+/// Lossless 256-bit decomposition of a 32-byte BLAKE3 payload hash into 8 canonical `u32`
+/// `BFieldElement`s for `Claim::input`.
+pub fn payload_hash_to_bfes(payload_hash: &Hash) -> [BFieldElement; 8] {
+    let mut out = [BFieldElement::new(0); 8];
+    for (i, elem) in out.iter_mut().enumerate() {
+        let limb = u32::from_le_bytes(payload_hash.0[i * 4..(i + 1) * 4].try_into().unwrap());
+        *elem = BFieldElement::new(limb as u64);
     }
-    Hash(out)
+    out
 }
 
-/// Strict canonical deserialization of a 32-byte `Hash` into a Miden `Word`.
-/// Rejects non-canonical values (`>= Goldilocks prime`) to prevent hash malleability.
-pub fn hash_to_word(h: &Hash) -> Option<Word> {
-    let mut felts = [Felt::new_unchecked(0); 4];
-    for i in 0..4 {
-        let v = u64::from_le_bytes(h.0[i * 8..(i + 1) * 8].try_into().unwrap());
-        felts[i] = Felt::new(v).ok()?;
-    }
-    Some(Word::new(felts))
-}
-
+/// Exact in-circuit Tip5 fixed-length pair hash matching Triton VM's `hash` instruction.
 #[inline]
-pub fn split_u64(v: u64) -> (u64, u64) {
-    (v & 0xFFFF_FFFF, v >> 32)
+pub fn zk_h2(left: Digest, right: Digest) -> Digest {
+    Tip5::hash_pair(left, right)
 }
 
-/// Exact in-circuit `hdword` hash: `Eidos::hash_elements(A || B)`.
+/// Exact in-circuit Merkle inner-node merge matching Triton VM's `merkle_step` instruction.
 #[inline]
-pub fn zk_h2(a: Word, b: Word) -> Word {
-    Eidos::hash_elements(&[a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+pub fn zk_merkle_merge(left: Digest, right: Digest) -> Digest {
+    Tip5::hash_pair(left, right)
 }
 
-/// Exact in-circuit Merkle inner-node merge matching Miden VM's `mtree_verify`.
-#[inline]
-pub fn zk_merkle_merge(left: Word, right: Word) -> Word {
-    Eidos::merge(&[left, right])
+/// Derive public `spend_root = Tip5::hash_pair(DOM_SPEND_ROOT, spend_secret)`.
+pub fn zk_spend_root(spend_secret: Digest) -> Digest {
+    zk_h2(digest_from_u64s(DOM_SPEND_ROOT), spend_secret)
 }
 
-/// Derive public `spend_root = hdword(DOM_SPEND_ROOT, spend_secret)`.
-pub fn zk_spend_root(spend_secret: Word) -> Word {
-    zk_h2(word_from_u64s(DOM_SPEND_ROOT), spend_secret)
-}
-
-/// Derive unlinkable one-time receiving key `owner_pk = hdword(spend_root, one_time_salt)`.
-pub fn zk_owner_pk(spend_root: Word, one_time_salt: Word) -> Word {
+/// Derive unlinkable one-time receiving key `owner_pk = Tip5::hash_pair(spend_root, one_time_salt)`.
+pub fn zk_owner_pk(spend_root: Digest, one_time_salt: Digest) -> Digest {
     zk_h2(spend_root, one_time_salt)
 }
 
 /// Compute the canonical in-circuit note commitment:
-/// `hdword(hdword([amt_lo, amt_hi, unlock_lo, unlock_hi], owner_pk), randomness)`.
+/// `Tip5::hash_pair(Tip5::hash_pair([amount, unlock_height, 0, 0, 0], owner_pk), randomness)`.
 pub fn zk_note_commitment(
     amount: u64,
     unlock_height: u64,
-    owner_pk: Word,
-    randomness: Word,
-) -> Word {
-    let (a_lo, a_hi) = split_u64(amount);
-    let (u_lo, u_hi) = split_u64(unlock_height);
-    let meta = word_from_u64s([a_lo, a_hi, u_lo, u_hi]);
+    owner_pk: Digest,
+    randomness: Digest,
+) -> Digest {
+    let meta = digest_from_u64s([amount, unlock_height, 0, 0, 0]);
     zk_h2(zk_h2(meta, owner_pk), randomness)
 }
 
 /// Compute the deterministic anti-double-spend nullifier for a real input note,
-/// bound to `aocl_leaf_index` to eliminate Faerie Gold duplicate-commitment burns:
-/// `hdword(hdword(DOM_NULLIFIER, hdword(commit, [leaf_lo, leaf_hi, 0, 0])), spend_secret)`.
-pub fn zk_real_nullifier(commit: Word, leaf_index: u64, spend_secret: Word) -> Word {
-    let (l_lo, l_hi) = split_u64(leaf_index);
-    let leaf_w = word_from_u64s([l_lo, l_hi, 0, 0]);
-    let bound_commit = zk_h2(commit, leaf_w);
-    zk_h2(zk_h2(word_from_u64s(DOM_NULLIFIER), bound_commit), spend_secret)
+/// bound to `aocl_leaf_index` to prevent duplicate-commitment replay:
+/// `Tip5::hash_pair(Tip5::hash_pair(DOM_NULLIFIER, Tip5::hash_pair(commit, [leaf_index, 0, 0, 0, 0])), spend_secret)`.
+pub fn zk_real_nullifier(commit: Digest, leaf_index: u64, spend_secret: Digest) -> Digest {
+    let leaf_d = digest_from_u64s([leaf_index, 0, 0, 0, 0]);
+    let bound_commit = zk_h2(commit, leaf_d);
+    zk_h2(zk_h2(digest_from_u64s(DOM_NULLIFIER), bound_commit), spend_secret)
 }
 
-/// Compute a cryptographically indistinguishable nullifier for a zero-value dummy input:
-/// `hdword(DOM_DUMMY_NULL, randomness)`.
-pub fn zk_dummy_nullifier(randomness: Word) -> Word {
-    zk_h2(word_from_u64s(DOM_DUMMY_NULL), randomness)
-}
-
-/// Compute the single 256-bit public inputs commitment verified on Miden VM's `StackOutputs`,
-/// including `outputs_payload_word` so stealth ciphertexts and view tags are 100% unmalleable.
-#[allow(clippy::too_many_arguments)]
-pub fn zk_public_inputs_hash(
-    anchor_root: Word,
-    anchor_height: u64,
-    fee: u64,
-    null0: Word,
-    null1: Word,
-    out0: Word,
-    out1: Word,
-    outputs_payload_word: Word,
-) -> Word {
-    let (ah_lo, ah_hi) = split_u64(anchor_height);
-    let (f_lo, f_hi) = split_u64(fee);
-    let meta = word_from_u64s([ah_lo, ah_hi, f_lo, f_hi]);
-    let left = zk_h2(zk_h2(anchor_root, meta), zk_h2(null0, null1));
-    let right = zk_h2(zk_h2(out0, out1), outputs_payload_word);
-    zk_h2(left, right)
+/// Compute a dummy nullifier for a zero-value padding input:
+/// `Tip5::hash_pair(DOM_DUMMY_NULL, randomness)`.
+pub fn zk_dummy_nullifier(randomness: Digest) -> Digest {
+    zk_h2(digest_from_u64s(DOM_DUMMY_NULL), randomness)
 }

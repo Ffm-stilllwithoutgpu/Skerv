@@ -135,6 +135,7 @@ fn build_rpc_client(args: &Args, token: &str) -> anyhow::Result<(reqwest::Client
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
+    #[allow(unused_mut)]
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
         .timeout(Duration::from_secs(30));

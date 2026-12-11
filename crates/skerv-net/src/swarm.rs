@@ -1317,7 +1317,7 @@ impl SkervNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skerv_core::{RemovalRecordData, StealthOutputData, TxInputData};
+    use skerv_core::{RemovalRecordData, StealthOutputData, TxInputData, ZkDigest};
 
     #[tokio::test]
     async fn test_dual_transport_tcp_noise_and_quic_swarm_startup() {
@@ -1342,20 +1342,20 @@ mod tests {
         assert_eq!(bob_ek.len(), P2P_MLKEM1024_EK_LEN);
 
         let empty_out = StealthOutputData {
-            commitment: Hash([7u8; 32]),
+            commitment: ZkDigest([7u64; 5]),
             view_tag: 9,
             kem_ciphertext: vec![1u8; P2P_MLKEM1024_CT_LEN],
             aead_nonce: [2u8; 24],
-            encrypted_note: vec![3u8; 144],
+            encrypted_note: vec![3u8; 160],
         };
         let empty_in = TxInputData {
             removal_record: RemovalRecordData {
-                nullifier_commitment: Hash([4u8; 32]),
+                nullifier_commitment: ZkDigest([4u64; 5]),
             },
         };
         let tx = Transaction {
             version: 1,
-            anchor_root: Hash::ZERO,
+            anchor_root: ZkDigest::ZERO,
             anchor_height: 10,
             inputs: [empty_in.clone(), empty_in],
             outputs: [empty_out.clone(), empty_out],

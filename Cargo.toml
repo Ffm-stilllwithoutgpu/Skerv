@@ -30,9 +30,7 @@ aes-gcm-siv = { version = "0.12", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 argon2 = { version = "0.6", features = ["zeroize"] }
 randomx-rs = "1.6"
-miden-vm = "1.0.0-rc.2"
-miden-core-lib = "1.0.0-rc.2"
-miden-crypto = "1.0.0-rc.2"
+triton-vm = { version = "9.1.0", default-features = false, features = ["no_profile"] }
 tokio-socks = { version = "0.5", features = ["tor"] }
 bip39 = { version = "3.0", features = ["zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
@@ -79,6 +77,3 @@ strip = true
 panic = "unwind"
 debug = false
 overflow-checks = true
-
-[patch.crates-io]
-miden-project = { path = "patches/miden-project" }

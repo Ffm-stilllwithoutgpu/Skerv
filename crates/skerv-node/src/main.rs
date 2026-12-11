@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use skerv_core::{
     block_subsidy, compute_next_target, compute_next_uniform_fee, default_data_dir, genesis_block,
     target_to_work, validate_timestamp, AsertAnchor, Block, BlockHeader, CoinbaseTx, FeeRingBuffer,
-    Hash, Network, NodeMode, Transaction, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH,
+    Hash, Network, NodeMode, Transaction, ZkDigest, COINBASE_MATURITY, DEFAULT_MAX_REORG_DEPTH,
     DEFAULT_P2P_PORT, DEFAULT_RPC_PORT, EXACT_MAX_SUPPLY, FEE_FLOOR, MAINNET_SEED_NODES,
     MAX_BLOCK_SIZE, MAX_COINBASE_EXTRA_DATA, MAX_MEMPOOL_TXS, MAX_RPC_ARCHIVAL_RANGE,
     MAX_RPC_NULLIFIER_BATCH, MAX_STARK_PROOF_SIZE, MIN_OUTPUT_UNLOCK_OFFSET, MIN_TARGET,
@@ -21,7 +21,7 @@ use skerv_core::{
     TESTNET_RPC_PORT, TESTNET_SEED_NODES,
 };
 use skerv_crypto::{
-    hash_to_word, word_to_hash, zk_note_commitment, MutatorSet, StarkProof, StarkVerifier,
+    digest_to_zk, zk_note_commitment, zk_to_digest, MutatorSet, StarkProof, StarkVerifier,
     StealthAddress, TxPublicInputs, MLKEM1024_CT_LEN, NOTE_CIPHERTEXT_FIXED_LEN,
 };
 use skerv_net::{
@@ -136,7 +136,7 @@ struct ChainState {
     asert_anchor: AsertAnchor,
     max_reorg_depth: u64,
     mempool: HashMap<Hash, Transaction>,
-    mempool_nullifiers: HashSet<Hash>,
+    mempool_nullifiers: HashSet<ZkDigest>,
     mempool_bytes: usize,
 }
 
@@ -452,7 +452,7 @@ impl ChainState {
         is_spent: F,
     ) -> Result<(), String>
     where
-        F: Fn(&Hash) -> bool,
+        F: Fn(&ZkDigest) -> bool,
     {
         if let Some(req_fee) = expected_fee {
             let max_fee = req_fee.saturating_mul(2);
@@ -563,7 +563,7 @@ impl ChainState {
         let mut selected_txs = Vec::new();
         let mut running_size = 4_096usize; // Conservative headroom for ML-KEM-1024 coinbase
         let mut temp_ms = self.mutator_set.clone();
-        let mut block_spent_nfs: HashSet<Hash> = HashSet::new();
+        let mut block_spent_nfs: HashSet<ZkDigest> = HashSet::new();
 
         let max_fee = uniform_fee.saturating_mul(2);
         for tx in self.mempool.values() {
@@ -627,7 +627,7 @@ impl ChainState {
             temp_ms.add_commitment(cb_out.commitment);
             (Some(cb_out), cb_pk, cb_note.randomness)
         } else {
-            (None, Hash::ZERO, [0u8; 32])
+            (None, ZkDigest::ZERO, ZkDigest::ZERO)
         };
 
         let mut extra_data = b"SKRV".to_vec();
@@ -686,9 +686,9 @@ impl ChainState {
         prev_ring: &FeeRingBuffer,
         seed_key: Hash,
         base_is_spent: F,
-    ) -> Result<(StateSnapshot, Vec<ArchivedStealthRecord>, Vec<Hash>), String>
+    ) -> Result<(StateSnapshot, Vec<ArchivedStealthRecord>, Vec<ZkDigest>), String>
     where
-        F: Fn(&Hash) -> bool,
+        F: Fn(&ZkDigest) -> bool,
     {
         let h = block.header.height;
         if block.header.version != 1 {
@@ -770,15 +770,15 @@ impl ChainState {
             // opens to EXACTLY `(expected_reward, h + COINBASE_MATURITY, owner_pk, randomness)`.
             // Prevents malicious miners from printing hidden coins or bypassing 60-block maturity
             // while preserving 100% miner stealth unlinkability!
-            let owner_pk_w = hash_to_word(&block.coinbase.owner_pk)
+            let owner_pk_d = zk_to_digest(&block.coinbase.owner_pk)
                 .ok_or_else(|| "non-canonical coinbase owner_pk".to_string())?;
-            let rand_w = hash_to_word(&Hash(block.coinbase.randomness))
+            let rand_d = zk_to_digest(&block.coinbase.randomness)
                 .ok_or_else(|| "non-canonical coinbase randomness".to_string())?;
-            let expected_cb_commit = word_to_hash(zk_note_commitment(
+            let expected_cb_commit = digest_to_zk(zk_note_commitment(
                 expected_reward,
                 h + COINBASE_MATURITY,
-                owner_pk_w,
-                rand_w,
+                owner_pk_d,
+                rand_d,
             ));
             if cb_out.commitment != expected_cb_commit {
                 return Err("coinbase commitment does not match consensus reward/maturity".into());
@@ -790,7 +790,7 @@ impl ChainState {
         let mut next_ms = prev_ms.clone();
         let mut archived = Vec::new();
         let mut new_nullifiers = Vec::new();
-        let mut block_seen_nfs: HashSet<Hash> = HashSet::new();
+        let mut block_seen_nfs: HashSet<ZkDigest> = HashSet::new();
         let mut total_collected_fees = 0u64;
 
         for tx in &block.transactions {
@@ -976,15 +976,15 @@ impl ChainState {
             {
                 return Err("side block invalid coinbase stealth output shape".into());
             }
-            let owner_pk_w = hash_to_word(&block.coinbase.owner_pk)
+            let owner_pk_d = zk_to_digest(&block.coinbase.owner_pk)
                 .ok_or_else(|| "side block non-canonical coinbase owner_pk".to_string())?;
-            let rand_w = hash_to_word(&Hash(block.coinbase.randomness))
+            let rand_d = zk_to_digest(&block.coinbase.randomness)
                 .ok_or_else(|| "side block non-canonical coinbase randomness".to_string())?;
-            let expected_cb_commit = word_to_hash(zk_note_commitment(
+            let expected_cb_commit = digest_to_zk(zk_note_commitment(
                 block.coinbase.reward,
                 h + COINBASE_MATURITY,
-                owner_pk_w,
-                rand_w,
+                owner_pk_d,
+                rand_d,
             ));
             if cb_out.commitment != expected_cb_commit {
                 return Err("side block coinbase commitment mismatch".into());
@@ -1100,7 +1100,7 @@ impl ChainState {
 
         let mut snapshots = Vec::with_capacity(branch_blocks.len());
         let mut archived_per_block = Vec::with_capacity(branch_blocks.len());
-        let mut branch_spent_nfs: HashSet<Hash> = HashSet::new();
+        let mut branch_spent_nfs: HashSet<ZkDigest> = HashSet::new();
         let anc_h = common_ancestor_header.height;
 
         for blk in &branch_blocks {
@@ -1426,18 +1426,18 @@ async fn rpc_check_nullifiers(
             format!("batch exceeds max {MAX_RPC_NULLIFIER_BATCH} nullifiers"),
         ));
     }
-    let candidates: Vec<Hash> = req
+    let candidates: Vec<ZkDigest> = req
         .nullifiers
         .iter()
-        .filter_map(|s| Hash::from_hex(s).ok())
+        .filter_map(|s| ZkDigest::from_hex(s).ok())
         .collect();
     let chain = app.read_chain();
     let mut spent = chain
         .store
         .filter_spent_nullifiers(&candidates)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // Also include pending mempool nullifiers so back-to-back wallet sends never collide!
-    let mut spent_set: HashSet<Hash> = spent.iter().copied().collect();
+    // Also include pending mempool nullifiers so back-to-back wallet sends never collide.
+    let mut spent_set: HashSet<ZkDigest> = spent.iter().copied().collect();
     for nf in &candidates {
         if chain.mempool_nullifiers.contains(nf) && spent_set.insert(*nf) {
             spent.push(*nf);

@@ -1,25 +1,25 @@
 //! Commitment-set ledger state (`MutatorSet`):
-//! - **Depth-40 Append-Only Commitment List (`AoclFrontier`)**: tracks up to `2^40`
-//!   note commitments using a 1,280-byte frontier in RAM.
-//! - **Wallet-side `LocalAoclTree`**: builds Depth-40 `MerklePath`s locally without
+//! - **Depth-31 Append-Only Commitment List (`AoclFrontier`)**: tracks up to `2^31`
+//!   (~2.15 billion) Tip5 note commitments using a 1,240-byte frontier in RAM.
+//! - **Wallet-side `LocalAoclTree`**: builds Depth-31 authentication paths locally without
 //!   querying leaf indices from remote nodes.
 //! - **Nullifier accumulator (`NullifierAcc`)**: constant-size rolling BLAKE3 commitment
 //!   paired with a disk-indexed `redb` nullifier B-tree table.
-//! - **16-block `AnchorWindow`**: keeps pending transactions valid across recent blocks (~32 min).
+//! - **10-block `AnchorWindow`**: keeps pending transactions valid across recent blocks (~20 min).
 
 use crate::zk_primitives::{
-    bytes_to_canonical_word, hash_to_word, word_to_hash, zk_dummy_nullifier, zk_merkle_merge,
-    zk_real_nullifier, AOCL_TREE_DEPTH,
-};
-use miden_vm::{
-    crypto::merkle::{MerklePath, MerkleStore},
-    Word,
+    bytes40_to_canonical_digest, digest_to_zk, zk_dummy_nullifier, zk_merkle_merge,
+    zk_real_nullifier, zk_to_digest, AOCL_TREE_DEPTH,
 };
 use serde::{Deserialize, Serialize};
-use skerv_core::{Hash, RemovalRecordData, MUTATOR_SET_ANCHOR_WINDOW};
+use skerv_core::{Hash, RemovalRecordData, ZkDigest, MUTATOR_SET_ANCHOR_WINDOW};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::OnceLock;
 use thiserror::Error;
+use triton_vm::prelude::Digest;
+
+/// 31 sibling digests from leaf level (`0`) to top level (`30`) for Triton VM `merkle_step`.
+pub type AoclAuthPath = Vec<ZkDigest>;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MutatorSetError {
@@ -28,18 +28,18 @@ pub enum MutatorSetError {
     #[error("invalid non-canonical nullifier commitment")]
     NonCanonicalNullifier,
     #[error("anchor root {root} at height {height} is outside the anchor window")]
-    ExpiredAnchorRoot { root: Hash, height: u64 },
-    #[error("AOCL Depth-40 tree capacity reached")]
+    ExpiredAnchorRoot { root: ZkDigest, height: u64 },
+    #[error("commitment tree Depth-31 capacity reached")]
     TreeFull,
     #[error("OS CSPRNG failure")]
     RngFailed,
 }
 
-/// Precomputed empty-subtree zero hashes for Depth-40 Eidos Merkle Tree.
-pub fn empty_subtree_roots() -> &'static [Word; (AOCL_TREE_DEPTH as usize) + 1] {
-    static ZEROS: OnceLock<[Word; (AOCL_TREE_DEPTH as usize) + 1]> = OnceLock::new();
+/// Precomputed empty-subtree zero hashes for the Depth-31 Tip5 Merkle tree.
+pub fn empty_subtree_roots() -> &'static [Digest; (AOCL_TREE_DEPTH as usize) + 1] {
+    static ZEROS: OnceLock<[Digest; (AOCL_TREE_DEPTH as usize) + 1]> = OnceLock::new();
     ZEROS.get_or_init(|| {
-        let mut z = [Word::default(); (AOCL_TREE_DEPTH as usize) + 1];
+        let mut z = [Digest::default(); (AOCL_TREE_DEPTH as usize) + 1];
         for d in 1..=(AOCL_TREE_DEPTH as usize) {
             z[d] = zk_merkle_merge(z[d - 1], z[d - 1]);
         }
@@ -47,13 +47,13 @@ pub fn empty_subtree_roots() -> &'static [Word; (AOCL_TREE_DEPTH as usize) + 1] 
     })
 }
 
-/// O(1)-RAM Depth-40 incremental Merkle frontier (Append-Only Commitment List, 1,280 bytes).
-/// Produces the exact Depth-40 Eidos Merkle root verified by Miden VM's `mtree_verify`.
+/// O(1)-RAM Depth-31 incremental Tip5 Merkle frontier (Append-Only Commitment List, 1,240 bytes).
+/// Produces the exact Depth-31 Tip5 Merkle root verified by Triton VM's `merkle_step`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AoclFrontier {
     leaf_count: u64,
-    cached_root: Hash,
-    frontier: Vec<Hash>,
+    cached_root: ZkDigest,
+    frontier: Vec<ZkDigest>,
 }
 
 impl Default for AoclFrontier {
@@ -66,11 +66,11 @@ impl AoclFrontier {
     pub fn new() -> Self {
         let zeros = empty_subtree_roots();
         let frontier = (0..AOCL_TREE_DEPTH as usize)
-            .map(|d| word_to_hash(zeros[d]))
+            .map(|d| digest_to_zk(zeros[d]))
             .collect();
         Self {
             leaf_count: 0,
-            cached_root: word_to_hash(zeros[AOCL_TREE_DEPTH as usize]),
+            cached_root: digest_to_zk(zeros[AOCL_TREE_DEPTH as usize]),
             frontier,
         }
     }
@@ -79,53 +79,56 @@ impl AoclFrontier {
         self.leaf_count
     }
 
-    pub fn root(&self) -> Hash {
+    pub fn root(&self) -> ZkDigest {
         self.cached_root
     }
 
-    /// Append a canonical 32-byte note commitment in O(40) time and O(1) memory,
+    /// Append a canonical 40-byte Tip5 note commitment in O(31) time and O(1) memory,
     /// returning its 0-based leaf index.
-    pub fn append(&mut self, commitment: Hash) -> u64 {
+    pub fn append(&mut self, commitment: ZkDigest) -> u64 {
         let max_leaves = 1u64 << AOCL_TREE_DEPTH;
-        assert!(self.leaf_count < max_leaves, "AOCL Depth-40 tree capacity reached");
+        assert!(
+            self.leaf_count < max_leaves,
+            "commitment tree Depth-31 capacity reached"
+        );
         let leaf_index = self.leaf_count;
         self.leaf_count = self.leaf_count.saturating_add(1);
 
         let zeros = empty_subtree_roots();
-        let mut cur =
-            hash_to_word(&commitment).unwrap_or_else(|| bytes_to_canonical_word(&commitment.0));
+        let mut cur = zk_to_digest(&commitment)
+            .unwrap_or_else(|| bytes40_to_canonical_digest(&commitment.to_bytes()));
         let mut idx = leaf_index;
 
         for level in 0..(AOCL_TREE_DEPTH as usize) {
             if (idx & 1) == 0 {
-                self.frontier[level] = word_to_hash(cur);
+                self.frontier[level] = digest_to_zk(cur);
                 cur = zk_merkle_merge(cur, zeros[level]);
             } else {
-                let left = hash_to_word(&self.frontier[level]).unwrap_or(zeros[level]);
+                let left = zk_to_digest(&self.frontier[level]).unwrap_or(zeros[level]);
                 cur = zk_merkle_merge(left, cur);
             }
             idx >>= 1;
         }
 
-        self.cached_root = word_to_hash(cur);
+        self.cached_root = digest_to_zk(cur);
         leaf_index
     }
 }
 
-/// Wallet-side sparse Depth-40 Merkle tree used locally by `skrv-cli` (and tests) to compute
-/// secret `MerklePath`s for Miden VM `AdviceInputs` without revealing leaf indices to any node.
+/// Wallet-side sparse Depth-31 Tip5 Merkle tree used locally by `skrv-cli` (and tests) to compute
+/// secret authentication paths for Triton VM `NonDeterminism` without querying remote nodes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalAoclTree {
     leaf_count: u64,
-    cached_root: Option<Hash>,
-    nodes: BTreeMap<(u8, u64), Hash>,
+    cached_root: Option<ZkDigest>,
+    nodes: BTreeMap<(u8, u64), ZkDigest>,
 }
 
 impl LocalAoclTree {
     pub fn new() -> Self {
         Self {
             leaf_count: 0,
-            cached_root: Some(word_to_hash(empty_subtree_roots()[AOCL_TREE_DEPTH as usize])),
+            cached_root: Some(digest_to_zk(empty_subtree_roots()[AOCL_TREE_DEPTH as usize])),
             nodes: BTreeMap::new(),
         }
     }
@@ -134,68 +137,67 @@ impl LocalAoclTree {
         self.leaf_count
     }
 
-    fn get_node(&self, level: u8, index: u64) -> Word {
+    fn get_node(&self, level: u8, index: u64) -> Digest {
         self.nodes
             .get(&(level, index))
-            .and_then(hash_to_word)
+            .and_then(zk_to_digest)
             .unwrap_or_else(|| empty_subtree_roots()[level as usize])
     }
 
-    pub fn append(&mut self, commitment: Hash) -> u64 {
+    pub fn append(&mut self, commitment: ZkDigest) -> u64 {
+        let max_leaves = 1u64 << AOCL_TREE_DEPTH;
+        assert!(
+            self.leaf_count < max_leaves,
+            "commitment tree Depth-31 capacity reached"
+        );
         let leaf_index = self.leaf_count;
         self.leaf_count += 1;
 
-        let mut cur_word =
-            hash_to_word(&commitment).unwrap_or_else(|| bytes_to_canonical_word(&commitment.0));
+        let mut cur_digest = zk_to_digest(&commitment)
+            .unwrap_or_else(|| bytes40_to_canonical_digest(&commitment.to_bytes()));
         let mut idx = leaf_index;
-        self.nodes.insert((0, idx), word_to_hash(cur_word));
+        self.nodes.insert((0, idx), digest_to_zk(cur_digest));
 
         for level in 0..AOCL_TREE_DEPTH {
             let sibling_idx = idx ^ 1;
             let sibling = self.get_node(level, sibling_idx);
             let parent = if idx & 1 == 0 {
-                zk_merkle_merge(cur_word, sibling)
+                zk_merkle_merge(cur_digest, sibling)
             } else {
-                zk_merkle_merge(sibling, cur_word)
+                zk_merkle_merge(sibling, cur_digest)
             };
             idx >>= 1;
-            cur_word = parent;
-            self.nodes.insert((level + 1, idx), word_to_hash(cur_word));
+            cur_digest = parent;
+            self.nodes.insert((level + 1, idx), digest_to_zk(cur_digest));
         }
 
-        self.cached_root = Some(word_to_hash(cur_word));
+        self.cached_root = Some(digest_to_zk(cur_digest));
         leaf_index
     }
 
-    pub fn root(&self) -> Hash {
+    pub fn root(&self) -> ZkDigest {
         self.cached_root
-            .unwrap_or_else(|| word_to_hash(empty_subtree_roots()[AOCL_TREE_DEPTH as usize]))
+            .unwrap_or_else(|| digest_to_zk(empty_subtree_roots()[AOCL_TREE_DEPTH as usize]))
     }
 
-    pub fn merkle_path(&self, leaf_index: u64) -> Option<MerklePath> {
+    /// Return the 31 sibling digests from leaf level (`0`) to top level (`30`) for `leaf_index`.
+    pub fn auth_path(&self, leaf_index: u64) -> Option<AoclAuthPath> {
         if leaf_index >= self.leaf_count {
             return None;
         }
         let mut siblings = Vec::with_capacity(AOCL_TREE_DEPTH as usize);
         let mut idx = leaf_index;
         for level in 0..AOCL_TREE_DEPTH {
-            siblings.push(self.get_node(level, idx ^ 1));
+            siblings.push(digest_to_zk(self.get_node(level, idx ^ 1)));
             idx >>= 1;
         }
-        Some(MerklePath::new(siblings))
-    }
-
-    pub fn add_leaf_path_to_store(&self, leaf_index: u64, store: &mut MerkleStore) -> Option<Word> {
-        let leaf = self.get_node(0, leaf_index);
-        let path = self.merkle_path(leaf_index)?;
-        store.add_merkle_path(leaf_index, leaf, path).ok()
+        Some(siblings)
     }
 }
 
-/// Helper constructors and O(1) rolling commitment accumulator for deterministic nullifiers.
+/// Rolling BLAKE3 commitment accumulator for spent nullifiers.
 ///
-/// The unbounded nullifier membership set itself is stored on disk in `redb`'s indexed
-/// `NULLIFIERS_TABLE` (zero RAM growth, zero Bloom-filter saturation forever!).
+/// Full nullifier membership is tracked on disk in `redb`'s indexed `NULLIFIERS_TABLE`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NullifierAcc {
     count: u64,
@@ -214,26 +216,27 @@ impl NullifierAcc {
     /// Construct a `RemovalRecordData` for a real note being spent, bound to its exact
     /// in-circuit deterministic nullifier `zk_real_nullifier(commitment, leaf_index, spend_secret)`.
     pub fn build_real_removal_record(
-        commitment: &Hash,
+        commitment: &ZkDigest,
         leaf_index: u64,
-        spend_secret: &[u8; 32],
+        spend_secret: &ZkDigest,
     ) -> RemovalRecordData {
-        let c_w = hash_to_word(commitment).unwrap_or_else(|| bytes_to_canonical_word(&commitment.0));
-        let sk_w = bytes_to_canonical_word(spend_secret);
-        let nullifier = word_to_hash(zk_real_nullifier(c_w, leaf_index, sk_w));
+        let c_d = zk_to_digest(commitment)
+            .unwrap_or_else(|| bytes40_to_canonical_digest(&commitment.to_bytes()));
+        let sk_d = zk_to_digest(spend_secret)
+            .unwrap_or_else(|| bytes40_to_canonical_digest(&spend_secret.to_bytes()));
+        let nullifier = digest_to_zk(zk_real_nullifier(c_d, leaf_index, sk_d));
         RemovalRecordData {
             nullifier_commitment: nullifier,
         }
     }
 
-    /// Construct a cryptographically indistinguishable dummy `RemovalRecordData` bound to
-    /// its in-circuit `zk_dummy_nullifier(dummy_randomness)`.
-    pub fn build_dummy_removal_record() -> Result<(RemovalRecordData, [u8; 32]), MutatorSetError> {
-        let mut raw = [0u8; 32];
+    /// Construct a dummy `RemovalRecordData` bound to `zk_dummy_nullifier(dummy_randomness)`.
+    pub fn build_dummy_removal_record() -> Result<(RemovalRecordData, ZkDigest), MutatorSetError> {
+        let mut raw = [0u8; 40];
         getrandom::fill(&mut raw).map_err(|_| MutatorSetError::RngFailed)?;
-        let rand_w = bytes_to_canonical_word(&raw);
-        let canonical_rand = word_to_hash(rand_w).0;
-        let nullifier = word_to_hash(zk_dummy_nullifier(rand_w));
+        let rand_d = bytes40_to_canonical_digest(&raw);
+        let canonical_rand = digest_to_zk(rand_d);
+        let nullifier = digest_to_zk(zk_dummy_nullifier(rand_d));
         Ok((
             RemovalRecordData {
                 nullifier_commitment: nullifier,
@@ -242,21 +245,21 @@ impl NullifierAcc {
         ))
     }
 
-    /// Validate that a removal record carries a canonical Goldilocks `Word` nullifier.
+    /// Validate that a removal record carries a canonical 5-element Goldilocks Tip5 digest.
     pub fn validate_record_format(record: &RemovalRecordData) -> Result<(), MutatorSetError> {
-        if hash_to_word(&record.nullifier_commitment).is_none() {
+        if zk_to_digest(&record.nullifier_commitment).is_none() {
             return Err(MutatorSetError::NonCanonicalNullifier);
         }
         Ok(())
     }
 
-    /// Absorb a spent nullifier into the collision-resistant sequential BLAKE3 accumulator.
+    /// Absorb a spent nullifier into the sequential BLAKE3 accumulator.
     pub fn record_spent(&mut self, record: &RemovalRecordData) -> Result<(), MutatorSetError> {
         Self::validate_record_format(record)?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"SKERV_NULLIFIER_ACC_V4");
         hasher.update(&self.rolling_hash);
-        hasher.update(record.nullifier_commitment.as_bytes());
+        hasher.update(&record.nullifier_commitment.to_bytes());
         hasher.update(&self.count.to_le_bytes());
         self.rolling_hash = *hasher.finalize().as_bytes();
         self.count = self.count.saturating_add(1);
@@ -273,11 +276,11 @@ impl NullifierAcc {
     }
 }
 
-/// Sliding 16-block anchor window of canonical Depth-40 `AoclFrontier` roots so mempool
-/// transactions remain valid across new blocks.
+/// Sliding 10-block anchor window of canonical Depth-31 `AoclFrontier` roots so mempool
+/// transactions remain valid across recent blocks.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnchorWindow {
-    anchors: VecDeque<(u64, Hash)>,
+    anchors: VecDeque<(u64, ZkDigest)>,
 }
 
 impl AnchorWindow {
@@ -285,20 +288,20 @@ impl AnchorWindow {
         Self::default()
     }
 
-    pub fn push(&mut self, height: u64, aocl_root: Hash) {
+    pub fn push(&mut self, height: u64, aocl_root: ZkDigest) {
         if self.anchors.len() >= MUTATOR_SET_ANCHOR_WINDOW {
             self.anchors.pop_front();
         }
         self.anchors.push_back((height, aocl_root));
     }
 
-    pub fn contains(&self, anchor_height: u64, anchor_root: &Hash) -> bool {
+    pub fn contains(&self, anchor_height: u64, anchor_root: &ZkDigest) -> bool {
         self.anchors
             .iter()
             .any(|(h, r)| *h == anchor_height && r == anchor_root)
     }
 
-    pub fn latest(&self) -> Option<(u64, Hash)> {
+    pub fn latest(&self) -> Option<(u64, ZkDigest)> {
         self.anchors.back().copied()
     }
 
@@ -311,10 +314,10 @@ impl AnchorWindow {
     }
 }
 
-/// Constant-size (~2 KB) Mutator Set consensus state combining:
-/// - Depth-40 `AoclFrontier` (Append-Only Commitment List, 1,280 bytes)
+/// Constant-size Mutator Set consensus state combining:
+/// - Depth-31 `AoclFrontier` (Append-Only Commitment List, 1,240 bytes)
 /// - `NullifierAcc` rolling commitment (40 bytes)
-/// - 16-block `AnchorWindow` (~640 bytes)
+/// - 10-block `AnchorWindow` (~480 bytes)
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutatorSet {
     pub aocl: AoclFrontier,
@@ -334,27 +337,27 @@ impl MutatorSet {
         }
     }
 
-    /// Add a new note commitment to the Depth-40 AOCL frontier and return its leaf index.
-    pub fn add_commitment(&mut self, commitment: Hash) -> u64 {
+    /// Add a new note commitment to the Depth-31 frontier and return its leaf index.
+    pub fn add_commitment(&mut self, commitment: ZkDigest) -> u64 {
         self.aocl.append(commitment)
     }
 
-    /// Current Depth-40 AOCL Merkle root (used as `anchor_root` in Miden ZK-STARK proofs).
-    pub fn aocl_root(&self) -> Hash {
+    /// Current Depth-31 Tip5 Merkle root (used as `anchor_root` in Triton VM STARK proofs).
+    pub fn aocl_root(&self) -> ZkDigest {
         self.aocl.root()
     }
 
-    /// Validate that `(anchor_height, anchor_root)` is in the 16-block anchor window,
+    /// Validate that `(anchor_height, anchor_root)` is in the anchor window,
     /// `record` has canonical format, and `is_spent(nullifier)` is false.
     pub fn verify_removal_with_anchor<F>(
         &self,
         anchor_height: u64,
-        anchor_root: &Hash,
+        anchor_root: &ZkDigest,
         record: &RemovalRecordData,
         is_spent: F,
     ) -> Result<(), MutatorSetError>
     where
-        F: FnOnce(&Hash) -> bool,
+        F: FnOnce(&ZkDigest) -> bool,
     {
         if !self.anchor_window.contains(anchor_height, anchor_root) {
             return Err(MutatorSetError::ExpiredAnchorRoot {
@@ -374,8 +377,8 @@ impl MutatorSet {
         self.nullifiers.record_spent(record)
     }
 
-    /// Finalize a block at `height`, recording the new Depth-40 AOCL root in the 16-block
-    /// anchor window and returning the combined Mutator Set state root for `BlockHeader`.
+    /// Finalize a block at `height`, recording the new Depth-31 root in the anchor window
+    /// and returning the combined Mutator Set state root for `BlockHeader`.
     pub fn commit_block_root(&mut self, height: u64) -> Hash {
         let aocl_r = self.aocl.root();
         self.anchor_window.push(height, aocl_r);
@@ -385,8 +388,8 @@ impl MutatorSet {
     /// Compute the canonical 32-byte Mutator Set root committed in `BlockHeader`.
     pub fn root(&self) -> Hash {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"SKERV_MUTATOR_SET_ROOT_V3");
-        hasher.update(self.aocl.root().as_bytes());
+        hasher.update(b"SKERV_MUTATOR_SET_ROOT_V4");
+        hasher.update(&self.aocl.root().to_bytes());
         hasher.update(self.nullifiers.digest().as_bytes());
         Hash(*hasher.finalize().as_bytes())
     }
@@ -395,71 +398,99 @@ impl MutatorSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zk_primitives::bytes40_to_canonical_zk;
+    use skerv_core::{genesis_block, Network};
     use std::collections::HashSet;
 
     #[test]
-    fn test_depth40_frontier_matches_full_local_tree_bit_for_bit() {
+    fn test_genesis_empty_mutator_set_root_matches() {
+        let ms = MutatorSet::new();
+        assert_eq!(genesis_block(Network::Mainnet).header.mutator_set_root, ms.root());
+        assert_eq!(genesis_block(Network::Testnet).header.mutator_set_root, ms.root());
+    }
+
+    #[test]
+    fn test_aocl_frontier_matches_local_tree_and_auth_path() {
         let mut frontier = AoclFrontier::new();
         let mut local = LocalAoclTree::new();
         assert_eq!(frontier.root(), local.root());
 
-        for i in 0u64..250 {
-            let mut raw = [0u8; 32];
+        let mut commits = Vec::new();
+        for i in 0u64..17 {
+            let mut raw = [0u8; 40];
             raw[..8].copy_from_slice(&i.to_le_bytes());
-            let c = word_to_hash(bytes_to_canonical_word(&raw));
-            assert_eq!(frontier.append(c), local.append(c));
-            assert_eq!(frontier.root(), local.root(), "mismatch at leaf {i}");
+            raw[8] = 0xAA;
+            let commit = bytes40_to_canonical_zk(&raw);
+            let idx_f = frontier.append(commit);
+            let idx_l = local.append(commit);
+            assert_eq!(idx_f, idx_l);
+            assert_eq!(frontier.root(), local.root());
+            commits.push(commit);
         }
 
-        // Verify constant O(1) serialized size (~1.3 KB regardless of tree growth!)
-        let bytes = bincode::serde::encode_to_vec(&frontier, bincode::config::standard()).unwrap();
-        assert!(bytes.len() < 2_048, "frontier bloated to {} bytes", bytes.len());
+        // Verify auth path recomputes exact root for an arbitrary leaf
+        let leaf_idx = 11u64;
+        let path = local.auth_path(leaf_idx).expect("auth path");
+        assert_eq!(path.len(), AOCL_TREE_DEPTH as usize);
+        let mut cur = zk_to_digest(&commits[leaf_idx as usize]).unwrap();
+        let mut idx = leaf_idx;
+        for sib_zk in path {
+            let sib = zk_to_digest(&sib_zk).unwrap();
+            cur = if idx & 1 == 0 {
+                zk_merkle_merge(cur, sib)
+            } else {
+                zk_merkle_merge(sib, cur)
+            };
+            idx >>= 1;
+        }
+        assert_eq!(digest_to_zk(cur), local.root());
     }
 
     #[test]
-    fn test_mutator_set_anchor_window_and_zero_saturation_nullifiers() {
+    fn test_nullifier_double_spend_and_anchor_window() {
         let mut ms = MutatorSet::new();
         let mut spent = HashSet::new();
 
-        let c1 = word_to_hash(bytes_to_canonical_word(&[1u8; 32]));
-        ms.add_commitment(c1);
+        let commit = bytes40_to_canonical_zk(&[7u8; 40]);
+        let sk = bytes40_to_canonical_zk(&[9u8; 40]);
+        let leaf_idx = ms.add_commitment(commit);
         ms.commit_block_root(1);
-        let root_h1 = ms.aocl_root();
+        let root_1 = ms.aocl_root();
 
+        let rr = NullifierAcc::build_real_removal_record(&commit, leaf_idx, &sk);
+
+        // Advance blocks while root_1 stays inside anchor window
         for h in 2u64..=(MUTATOR_SET_ANCHOR_WINDOW as u64) {
-            let c = word_to_hash(bytes_to_canonical_word(&[h as u8; 32]));
-            ms.add_commitment(c);
             ms.commit_block_root(h);
         }
-        assert!(ms.anchor_window.contains(1, &root_h1));
 
-        let rr = NullifierAcc::build_real_removal_record(&c1, 0, &[7u8; 32]);
-        ms.verify_removal_with_anchor(1, &root_h1, &rr, |nf| spent.contains(nf))
-            .expect("valid within anchor window");
-        spent.insert(rr.nullifier_commitment);
+        assert!(ms
+            .verify_removal_with_anchor(1, &root_1, &rr, |nf| spent.contains(nf))
+            .is_ok());
+
         ms.apply_removal(&rr).unwrap();
+        spent.insert(rr.nullifier_commitment);
 
-        // Faerie Gold protection: same commitment at a different leaf index produces a distinct nullifier
-        let rr_leaf1 = NullifierAcc::build_real_removal_record(&c1, 1, &[7u8; 32]);
-        assert_ne!(rr.nullifier_commitment, rr_leaf1.nullifier_commitment);
+        assert_eq!(
+            ms.verify_removal_with_anchor(1, &root_1, &rr, |nf| spent.contains(nf)),
+            Err(MutatorSetError::DoubleSpend)
+        );
 
-        // Double spend immediately rejected with 0% false positives
-        let err = ms
-            .verify_removal_with_anchor(1, &root_h1, &rr, |nf| spent.contains(nf))
-            .unwrap_err();
-        assert_eq!(err, MutatorSetError::DoubleSpend);
-
-        // One more block expires height 1 from the anchor window
+        // Advance one more block so height 1 expires from the anchor window
         ms.commit_block_root((MUTATOR_SET_ANCHOR_WINDOW as u64) + 1);
-        assert!(!ms.anchor_window.contains(1, &root_h1));
+        let (rr_dummy, _) = NullifierAcc::build_dummy_removal_record().unwrap();
+        assert!(matches!(
+            ms.verify_removal_with_anchor(1, &root_1, &rr_dummy, |nf| spent.contains(nf)),
+            Err(MutatorSetError::ExpiredAnchorRoot { .. })
+        ));
     }
 
     #[test]
-    fn test_genesis_mutator_set_root_matches_empty_state() {
-        let ms = MutatorSet::new();
-        let mainnet = skerv_core::genesis_block(skerv_core::Network::Mainnet);
-        let testnet = skerv_core::genesis_block(skerv_core::Network::Testnet);
-        assert_eq!(mainnet.header.mutator_set_root, ms.root());
-        assert_eq!(testnet.header.mutator_set_root, ms.root());
+    fn test_leaf_index_binding_prevents_faerie_gold_collision() {
+        let commit = bytes40_to_canonical_zk(&[42u8; 40]);
+        let sk = bytes40_to_canonical_zk(&[99u8; 40]);
+        let rr0 = NullifierAcc::build_real_removal_record(&commit, 0, &sk);
+        let rr1 = NullifierAcc::build_real_removal_record(&commit, 1, &sk);
+        assert_ne!(rr0.nullifier_commitment, rr1.nullifier_commitment);
     }
 }

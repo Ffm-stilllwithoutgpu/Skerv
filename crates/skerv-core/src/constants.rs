@@ -41,11 +41,11 @@ pub const TRANSFER_MATURITY: u64 = 10; // 10 confirmations (~20 min)
 pub const COINBASE_MATURITY: u64 = 60; // 60 confirmations (~2 hours)
 
 /// Mutator Set & Mempool anchor window.
-/// With `MUTATOR_SET_ANCHOR_WINDOW = 16` (~32 min mempool survival) and
-/// `MIN_OUTPUT_UNLOCK_OFFSET = 26` (`16 + TRANSFER_MATURITY`), every transfer output is
-/// mathematically guaranteed >= 10 confirmations even if created against the oldest valid anchor!
-pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 16; // Last 16 blocks (~32 min)
-pub const MIN_OUTPUT_UNLOCK_OFFSET: u64 = (MUTATOR_SET_ANCHOR_WINDOW as u64) + TRANSFER_MATURITY; // 26 blocks
+/// With `MUTATOR_SET_ANCHOR_WINDOW = 10` (~20 min mempool survival) and
+/// `MIN_OUTPUT_UNLOCK_OFFSET = 20` (`10 + TRANSFER_MATURITY`), every transfer output is
+/// guaranteed >= 10 confirmations even if created against the oldest valid anchor.
+pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 10; // Last 10 blocks (~20 min)
+pub const MIN_OUTPUT_UNLOCK_OFFSET: u64 = (MUTATOR_SET_ANCHOR_WINDOW as u64) + TRANSFER_MATURITY; // 20 blocks (~40 min)
 pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices per removal record
 
 /// Default seed peer multiaddrs (empty until public seed nodes are operated).
@@ -88,8 +88,8 @@ pub const RANDOMX_EPOCH_LAG: u64 = 64;
 /// Pruning retention window for pruned nodes.
 pub const PRUNED_RETAIN_BLOCKS: u64 = 2_048;
 
-/// Maximum serialized size of a single ZK-STARK proof (512 KiB anti-bloat cap for full Miden FRI proof).
-pub const MAX_STARK_PROOF_SIZE: usize = 524_288;
+/// Maximum serialized size of a single ZK-STARK proof (1.5 MiB cap for 160-bit Triton VM FRI proof).
+pub const MAX_STARK_PROOF_SIZE: usize = 1_572_864;
 /// Maximum byte length of coinbase `extra_data` (anti-bloat cap).
 pub const MAX_COINBASE_EXTRA_DATA: usize = 128;
 /// Maximum number of transactions held in the node mempool (anti-OOM cap).

@@ -5,6 +5,7 @@ use crate::constants::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use zeroize::Zeroize;
 
 /// 256-bit unsigned integer (`[hi, lo]`) for overflow-proof cumulative PoW work over millennia.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default, Hash, Serialize, Deserialize)]
@@ -112,6 +113,59 @@ impl fmt::Display for Hash {
     }
 }
 
+/// Canonical 5-element Goldilocks field digest (40 bytes / 320 bits) used for Tip5
+/// commitments, nullifiers, stealth spend keys, and Depth-31 commitment tree roots.
+#[derive(
+    Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize, Zeroize,
+)]
+pub struct ZkDigest(pub [u64; 5]);
+
+impl ZkDigest {
+    pub const ZERO: Self = Self([0u64; 5]);
+    pub const BYTES: usize = 40;
+
+    pub fn to_bytes(&self) -> [u8; 40] {
+        let mut out = [0u8; 40];
+        for (i, limb) in self.0.iter().enumerate() {
+            out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8; 40]) -> Self {
+        let mut arr = [0u64; 5];
+        for (i, limb) in arr.iter_mut().enumerate() {
+            *limb = u64::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+        Self(arr)
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.to_bytes())
+    }
+
+    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
+        let bytes = hex::decode(s)?;
+        if bytes.len() != Self::BYTES {
+            return Err(hex::FromHexError::InvalidStringLength);
+        }
+        let arr: [u8; 40] = bytes.try_into().unwrap();
+        Ok(Self::from_bytes(&arr))
+    }
+}
+
+impl fmt::Debug for ZkDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ZkDigest({}..)", &self.to_hex()[..16])
+    }
+}
+
+impl fmt::Display for ZkDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
 /// Network selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Network {
@@ -160,20 +214,19 @@ pub enum NodeMode {
     Miner,
 }
 
-/// Serialized stealth output (FIPS 203 NIST Level 5 ML-KEM-1024 ciphertext +
-/// 1-byte view tag + Cascaded AES-256-GCM-SIV / XChaCha20-Poly1305 encrypted note).
-/// Retained forever by Archival nodes (~1.8 KB per output, ~3.6 KB per 2-out tx).
+/// Serialized stealth output (FIPS 203 ML-KEM-1024 ciphertext + 1-byte view tag +
+/// AES-256-GCM-SIV / XChaCha20-Poly1305 encrypted note).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StealthOutputData {
-    /// In-circuit Eidos commitment added to the Depth-40 AOCL Merkle tree.
-    pub commitment: Hash,
+    /// In-circuit Tip5 commitment added to the Depth-31 commitment tree.
+    pub commitment: ZkDigest,
     /// 1-byte view tag derived from BLAKE3 + SHA3-512 over the ML-KEM-1024 shared secret.
     pub view_tag: u8,
     /// ML-KEM-1024 ciphertext (1,568 bytes).
     pub kem_ciphertext: Vec<u8>,
     /// 24-byte outer XChaCha20-Poly1305 nonce (also folds into inner AES-256-GCM-SIV nonce).
     pub aead_nonce: [u8; 24],
-    /// Constant-size 144-byte AEAD note ciphertext (AES-256-GCM-SIV inside XChaCha20-Poly1305).
+    /// Constant-size 160-byte AEAD note ciphertext (AES-256-GCM-SIV inside XChaCha20-Poly1305).
     pub encrypted_note: Vec<u8>,
 }
 
@@ -182,15 +235,15 @@ pub struct StealthOutputData {
 /// Stored in an indexed `redb` B-tree with zero false positives.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemovalRecordData {
-    /// Deterministic 256-bit nullifier derived in-circuit from `(commitment, leaf_index, spend_secret)`
+    /// Deterministic 320-bit Tip5 nullifier derived in-circuit from `(commitment, leaf_index, spend_secret)`
     /// (or a random-looking dummy nullifier for zero-value padding inputs).
-    pub nullifier_commitment: Hash,
+    pub nullifier_commitment: ZkDigest,
 }
 
 /// Input entry inside a fixed 2-in / 2-out transaction.
 ///
 /// Real inputs and zero-value dummy inputs share the same on-chain wire layout
-/// (a single 32-byte canonical nullifier commitment).
+/// (a single 40-byte canonical Tip5 nullifier commitment).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxInputData {
     pub removal_record: RemovalRecordData,
@@ -201,8 +254,8 @@ pub struct TxInputData {
 pub struct Transaction {
     /// Protocol version (v1).
     pub version: u16,
-    /// Mutator Set root anchor from any of the last 16 blocks.
-    pub anchor_root: Hash,
+    /// Depth-31 commitment tree root anchor from any of the last 10 blocks.
+    pub anchor_root: ZkDigest,
     /// Block height at which the anchor root was valid.
     pub anchor_height: u64,
     /// Exactly 2 inputs (real or zero-value dummy).
@@ -219,15 +272,15 @@ impl Transaction {
     /// Canonical transaction ID (BLAKE3 over non-witness transaction body).
     pub fn txid(&self) -> Hash {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"SKERV_TXID_V1");
+        hasher.update(b"SKERV_TXID_V2");
         hasher.update(&self.version.to_le_bytes());
-        hasher.update(self.anchor_root.as_bytes());
+        hasher.update(&self.anchor_root.to_bytes());
         hasher.update(&self.anchor_height.to_le_bytes());
         for inp in &self.inputs {
-            hasher.update(inp.removal_record.nullifier_commitment.as_bytes());
+            hasher.update(&inp.removal_record.nullifier_commitment.to_bytes());
         }
         for out in &self.outputs {
-            hasher.update(out.commitment.as_bytes());
+            hasher.update(&out.commitment.to_bytes());
             hasher.update(&[out.view_tag]);
             hasher.update(&(out.kem_ciphertext.len() as u32).to_le_bytes());
             hasher.update(&out.kem_ciphertext);
@@ -291,9 +344,9 @@ pub struct CoinbaseTx {
     /// Stealth output to the miner (unlock_height = height + COINBASE_MATURITY).
     pub output: Option<StealthOutputData>,
     /// Unlinkable one-time receiving key for consensus commitment opening verification.
-    pub owner_pk: Hash,
+    pub owner_pk: ZkDigest,
     /// Canonical blinding factor for consensus commitment opening verification.
-    pub randomness: [u8; 32],
+    pub randomness: ZkDigest,
     /// Arbitrary extra data (e.g., genesis news headline or miner extra-nonce).
     pub extra_data: Vec<u8>,
 }

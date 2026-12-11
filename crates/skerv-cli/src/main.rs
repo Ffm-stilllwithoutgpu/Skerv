@@ -8,17 +8,17 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use bip39::{Language, Mnemonic};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use clap::{Parser, Subcommand};
-use miden_vm::crypto::merkle::MerkleStore;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
 use skerv_core::{
-    default_data_dir, Hash, Transaction, TxInputData, ATOMIC_UNITS_PER_SKRV,
+    default_data_dir, Transaction, TxInputData, ZkDigest, ATOMIC_UNITS_PER_SKRV,
     MIN_OUTPUT_UNLOCK_OFFSET,
 };
 use skerv_crypto::{
-    AoclFrontier, LocalAoclTree, NotePlaintext, NoteWitness, NullifierAcc, StarkProver,
-    StealthAddress, StealthViewKeys, StealthWalletKeys, TxPublicInputs, TxWitness,
+    bytes40_to_canonical_zk, AoclAuthPath, AoclFrontier, LocalAoclTree, NotePlaintext, NoteWitness,
+    NullifierAcc, StarkProver, StealthAddress, StealthViewKeys, StealthWalletKeys, TxPublicInputs,
+    TxWitness,
 };
 use skerv_storage::ArchivedStealthRecord;
 use std::collections::HashSet;
@@ -32,7 +32,7 @@ const ARGON2_M_COST_KIB: u32 = 131_072;
 const ARGON2_T_COST: u32 = 4;
 const ARGON2_P_COST: u32 = 1;
 const WALLET_FILE_VERSION: u16 = 3;
-const WALLET_CACHE_VERSION: u16 = 2;
+const WALLET_CACHE_VERSION: u16 = 3;
 const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
 
 #[derive(Parser, Debug)]
@@ -142,9 +142,9 @@ struct EncryptedWalletFile {
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedOwnedNote {
     block_height: u64,
-    commitment: Hash,
+    commitment: ZkDigest,
     note: NotePlaintext,
-    owner_pk: Hash,
+    owner_pk: ZkDigest,
     aocl_leaf_index: u64,
 }
 
@@ -154,9 +154,9 @@ struct WalletCachePlaintext {
     version: u16,
     wallet_address: String,
     synced_height: u64,
-    synced_aocl_root: Hash,
+    synced_aocl_root: ZkDigest,
     aocl_frontier: AoclFrontier,
-    aocl_leaves: Vec<Hash>,
+    aocl_leaves: Vec<ZkDigest>,
     owned_notes: Vec<CachedOwnedNote>,
 }
 
@@ -181,11 +181,11 @@ struct OwnedNote {
     #[zeroize(skip)]
     note: NotePlaintext,
     #[zeroize(skip)]
-    owner_pk: Hash,
-    spend_secret: [u8; 32],
+    owner_pk: ZkDigest,
+    spend_secret: ZkDigest,
     aocl_leaf_index: u64,
     #[zeroize(skip)]
-    commitment: Hash,
+    commitment: ZkDigest,
 }
 
 /// Exact integer SKRV formatting (8 decimal places).
@@ -573,6 +573,7 @@ fn build_rpc_client(cli: &Cli) -> anyhow::Result<(reqwest::Client, String)> {
         HeaderValue::from_str(&format!("Bearer {token}"))?,
     );
 
+    #[allow(unused_mut)]
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
         .timeout(Duration::from_secs(30));
@@ -919,9 +920,9 @@ async fn check_nullifiers_privacy_padded(
         let mut nf_list: Vec<String> = chunk.to_vec();
         let decoy_count = nf_list.len().clamp(16, 512);
         for _ in 0..decoy_count {
-            let mut rnd = [0u8; 32];
+            let mut rnd = [0u8; 40];
             getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
-            nf_list.push(hex::encode(rnd));
+            nf_list.push(bytes40_to_canonical_zk(&rnd).to_hex());
         }
         for i in (1..nf_list.len()).rev() {
             let mut b = [0u8; 8];
@@ -973,7 +974,7 @@ async fn sync_owned_notes(
             .error_for_status()?
             .json()
             .await?;
-        let expected_root = Hash::from_hex(&status.aocl_root)?;
+        let expected_root = ZkDigest::from_hex(&status.aocl_root)?;
 
         // Fast path: incremental sync from encrypted local cache (auto-recovers on reorg)
         if let Some(mut state) = cached.take() {
@@ -1032,7 +1033,7 @@ async fn sync_owned_notes(
 
         // Full streaming scan from block 0 (first run, --no-cache, or post-reorg recovery)
         let mut frontier = AoclFrontier::new();
-        let mut leaves: Vec<Hash> = Vec::new();
+        let mut leaves: Vec<ZkDigest> = Vec::new();
         let mut owned_cached: Vec<CachedOwnedNote> = Vec::new();
 
         let contiguous = stream_archival_pages(client, rpc_base, 0, status.height, |page| {
@@ -1106,7 +1107,7 @@ async fn sync_owned_notes(
         None
     };
 
-    let mut spend_secret = Zeroizing::new(keys.spend_secret_bytes());
+    let mut spend_secret = Zeroizing::new(keys.spend_secret_zk());
     let mut candidates = Vec::with_capacity(state.owned_notes.len());
     let mut nf_hexes = Vec::with_capacity(state.owned_notes.len());
     for cnote in state.owned_notes {
@@ -1238,7 +1239,7 @@ async fn main() -> anyhow::Result<()> {
                     .error_for_status()?
                     .json()
                     .await?;
-                let expected_root = Hash::from_hex(&status.aocl_root)?;
+                let expected_root = ZkDigest::from_hex(&status.aocl_root)?;
 
                 let mut frontier = AoclFrontier::new();
                 let mut expected_idx = 0u64;
@@ -1569,15 +1570,13 @@ async fn broadcast_2in_2out_tx(
     let outputs_payload_hash =
         Transaction::compute_outputs_payload_hash(&[out0.clone(), out1.clone()]);
 
-    let mut merkle_store = MerkleStore::default();
-    let mut make_input = |opt: Option<&&OwnedNote>| -> anyhow::Result<(TxInputData, NoteWitness)> {
+    let make_input = |opt: Option<&&OwnedNote>|
+        -> anyhow::Result<(TxInputData, NoteWitness, Option<AoclAuthPath>)> {
         match opt {
             Some(n) => {
-                local_aocl
-                    .add_leaf_path_to_store(n.aocl_leaf_index, &mut merkle_store)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing local Merkle path for leaf {}", n.aocl_leaf_index)
-                    })?;
+                let path = local_aocl.auth_path(n.aocl_leaf_index).ok_or_else(|| {
+                    anyhow::anyhow!("missing local Merkle path for leaf {}", n.aocl_leaf_index)
+                })?;
                 let rr = NullifierAcc::build_real_removal_record(
                     &n.commitment,
                     n.aocl_leaf_index,
@@ -1595,6 +1594,7 @@ async fn broadcast_2in_2out_tx(
                         one_time_salt: n.note.one_time_salt,
                         aocl_leaf_index: n.aocl_leaf_index,
                     },
+                    Some(path),
                 ))
             }
             None => {
@@ -1602,20 +1602,21 @@ async fn broadcast_2in_2out_tx(
                 Ok((
                     TxInputData { removal_record: rr },
                     NoteWitness::dummy_with_randomness(dummy_rand),
+                    None,
                 ))
             }
         }
     };
 
-    let (i0, w0) = make_input(chosen.first())?;
-    let (i1, w1) = make_input(chosen.get(1))?;
-    let ((tx_in0, w_in0), (tx_in1, w_in1)) = if random_bool()? {
-        ((i0, w0), (i1, w1))
+    let (i0, w0, p0) = make_input(chosen.first())?;
+    let (i1, w1, p1) = make_input(chosen.get(1))?;
+    let ((tx_in0, w_in0, path0), (tx_in1, w_in1, path1)) = if random_bool()? {
+        ((i0, w0, p0), (i1, w1, p1))
     } else {
-        ((i1, w1), (i0, w0))
+        ((i1, w1, p1), (i0, w0, p0))
     };
 
-    let anchor_root = Hash::from_hex(&status.aocl_root)?;
+    let anchor_root = ZkDigest::from_hex(&status.aocl_root)?;
     let pub_inputs = TxPublicInputs {
         anchor_root,
         anchor_height: status.height,
@@ -1637,7 +1638,7 @@ async fn broadcast_2in_2out_tx(
                 unlock_height: note0.unlock_height,
                 randomness: note0.randomness,
                 owner_pk: pk0,
-                spend_secret: [0u8; 32],
+                spend_secret: ZkDigest::ZERO,
                 one_time_salt: note0.one_time_salt,
                 aocl_leaf_index: 0,
             },
@@ -1647,7 +1648,7 @@ async fn broadcast_2in_2out_tx(
                 unlock_height: note1.unlock_height,
                 randomness: note1.randomness,
                 owner_pk: pk1,
-                spend_secret: [0u8; 32],
+                spend_secret: ZkDigest::ZERO,
                 one_time_salt: note1.one_time_salt,
                 aocl_leaf_index: 0,
             },
@@ -1655,8 +1656,8 @@ async fn broadcast_2in_2out_tx(
         fee,
     };
 
-    eprintln!("Generating STARK proof...");
-    let proof = StarkProver::prove(&pub_inputs, &witness, merkle_store)?;
+    eprintln!("Generating 160-bit ZK-STARK proof...");
+    let proof = StarkProver::prove(&pub_inputs, &witness, [path0, path1])?;
     let tx = Transaction {
         version: 1,
         anchor_root,

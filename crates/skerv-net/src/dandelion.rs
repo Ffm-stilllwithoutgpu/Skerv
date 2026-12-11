@@ -171,11 +171,11 @@ impl DandelionRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skerv_core::{RemovalRecordData, StealthOutputData, TxInputData};
+    use skerv_core::{RemovalRecordData, StealthOutputData, TxInputData, ZkDigest};
 
     fn dummy_tx(seed: u8) -> Transaction {
         let empty_out = StealthOutputData {
-            commitment: Hash([seed; 32]),
+            commitment: ZkDigest([seed as u64; 5]),
             view_tag: seed,
             kem_ciphertext: vec![],
             aead_nonce: [0u8; 24],
@@ -183,12 +183,12 @@ mod tests {
         };
         let empty_in = TxInputData {
             removal_record: RemovalRecordData {
-                nullifier_commitment: Hash::ZERO,
+                nullifier_commitment: ZkDigest::ZERO,
             },
         };
         Transaction {
             version: 1,
-            anchor_root: Hash::ZERO,
+            anchor_root: ZkDigest::ZERO,
             anchor_height: 0,
             inputs: [empty_in.clone(), empty_in],
             outputs: [empty_out.clone(), empty_out],

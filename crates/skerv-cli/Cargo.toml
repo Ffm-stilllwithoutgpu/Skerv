@@ -12,7 +12,6 @@ path = "src/main.rs"
 skerv-core.workspace = true
 skerv-crypto.workspace = true
 skerv-storage.workspace = true
-miden-vm.workspace = true
 bip39.workspace = true
 argon2.workspace = true
 blake3.workspace = true

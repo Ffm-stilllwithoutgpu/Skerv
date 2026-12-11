@@ -4,10 +4,10 @@ This software is provided as-is, without warranty of any kind (see `MIT` / `Apac
 
 ## Cryptographic Bounds & Trade-Offs
 
-- **Stealth outputs**: FIPS 203 `ML-KEM-1024` + `BLAKE3-256` / `SHA3-512` key derivation + `AES-256-GCM-SIV` inside `XChaCha20-Poly1305` (144-byte constant note payload). Both AEAD layers derive keys from the same KEM shared secret (algorithm diversity, not independent secret material).
-- **Transaction proofs**: `miden-vm 1.0.0-rc.2` with `HashFunction::Blake3_256` and zero precompiles.
-  - Soundness: verified at **96-bit conjectured security** (imposed by `miden-vm 1.0.0-rc.2` parameters).
-  - Privacy: `miden-vm 1.0.0-rc.2` does not implement formal zero-knowledge FRI; the circuit applies 48 rounds of CSPRNG trace blinding plus 2 random depth-40 Merkle verifications as a practical obfuscation defense.
+- **Stealth outputs**: FIPS 203 `ML-KEM-1024` + `BLAKE3-256` / `SHA3-512` key derivation + `AES-256-GCM-SIV` inside `XChaCha20-Poly1305` (160-byte constant note payload). Both AEAD layers derive keys from the same KEM shared secret (algorithm diversity, not independent secret material).
+- **Transaction proofs**: stable `triton-vm 9.1.0` (`Stark::default()`) over Tip5 (320-bit / 5-element Goldilocks digests).
+  - Soundness: verified at **160-bit conjectured security** (`security_level = 160`, FRI expansion factor 4).
+  - Privacy: formal cryptographic zero-knowledge built into Triton VM's STARK prover (trace polynomial randomizers, randomized quotient segments, and extension-field FRI batch randomizer), combined with constant-path branchless input verification so dummy and real inputs produce identical execution trace shapes.
 - **No forward secrecy for wallet keys**: As in Bitcoin and Monero, compromising a wallet's 24-word seed phrase reveals its transaction history, and exporting a view-only key permanently grants read access to incoming outputs for that wallet.
 
 ## Network & Node Protections
@@ -22,7 +22,7 @@ This software is provided as-is, without warranty of any kind (see `MIT` / `Apac
 - `wallet.dat` encrypts the 24-word seed phrase with Argon2id (128 MiB RAM, 4 iterations, 32-byte salt) + `AES-256-GCM-SIV` + `XChaCha20-Poly1305` (atomic write, mode `0600` on Unix). The public receiving address is stored unencrypted in `wallet.dat` so `skrv-cli address` works without unlocking.
 - `<wallet>.cache` stores synced note metadata encrypted with a key derived from both the wallet's Argon2id master key and view key (atomic write, mode `0600`). It never stores `spend_secret`.
 - Secret prompts (`password`, `mnemonic`, `view_key`) read interactively without terminal echo by default.
-- Depth-40 Merkle paths are constructed locally. Nullifier queries to remote RPCs are padded with random decoys and shuffled, though querying an untrusted remote node still reveals a bounded anonymity set of queried nullifiers.
+- Depth-31 Merkle paths are constructed locally. Nullifier queries to remote RPCs are padded with random canonical decoys and shuffled, though querying an untrusted remote node still reveals a bounded anonymity set of queried nullifiers.
 
 ## Clean CI Builds
 

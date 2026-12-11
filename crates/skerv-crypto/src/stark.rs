@@ -1,304 +1,281 @@
-//! Transaction STARK proof engine using `miden-vm 1.0.0-rc.2` (BLAKE3-256 FRI,
-//! 96-bit conjectured soundness, zero precompiles).
+//! Transaction zero-knowledge STARK proof engine using `triton-vm 9.1.0`
+//! (Tip5 FRI, **160-bit conjectured security**, formal built-in zero-knowledge
+//! via trace column, quotient segment, and FRI batch randomizers).
 //!
 //! In-circuit checks enforced by `SKERV_TX_PROGRAM`:
-//! 1. Depth-40 Merkle membership (`mtree_verify`) against `anchor_root`.
+//! 1. Branchless Depth-31 Tip5 Merkle membership (`merkle_step` x 31) against `anchor_root`.
 //! 2. Hash-based spend ownership (`spend_secret -> spend_root -> owner_pk`).
 //! 3. Input note commitment opening from private `(amount, unlock_height, owner_pk, randomness)`.
 //! 4. Input maturity (`in.unlock_height <= anchor_height`).
-//! 5. Output maturity (`out.unlock_height >= anchor_height + 26`).
+//! 5. Output maturity (`anchor_height + MIN_OUTPUT_UNLOCK_OFFSET <= out.unlock_height`).
 //! 6. Deterministic nullifier derivation bound to `aocl_leaf_index` + `nullifier_0 != nullifier_1`.
-//! 7. Unsigned range checks (`<= EXACT_MAX_SUPPLY`) + 64-bit value conservation (`in0 + in1 == out0 + out1 + fee`).
+//! 7. Unsigned range checks (`<= EXACT_MAX_SUPPLY`) + overflow-free value conservation (`in0 + in1 == out0 + out1 + fee`).
 //! 8. Output commitment derivation + `out_commit_0 != out_commit_1`.
-//! 9. Payload commitment binding (`outputs_payload_hash` folded into `StackOutputs`).
-//!
-//! Note on privacy: `miden-vm 1.0.0-rc.2` does not provide formal FRI zero-knowledge;
-//! `blind_trace` adds 48 rounds of CSPRNG trace blinding plus 2 random depth-40 Merkle
-//! verifications as a practical obfuscation layer.
+//! 9. Full 256-bit `outputs_payload_hash` bound via `Claim::input` and `read_io`.
 
+use crate::mutator_set::AoclAuthPath;
 use crate::zk_primitives::{
-    bytes_to_canonical_word, hash_to_word, split_u64, word_from_u64s, zk_note_commitment,
-    zk_owner_pk, zk_public_inputs_hash, zk_spend_root, AOCL_TREE_DEPTH,
-};
-use miden_core_lib::CoreLibrary;
-use miden_vm::{
-    advice::AdviceInputs,
-    assembly::Linkage,
-    crypto::merkle::{MerklePath, MerkleStore},
-    processor::Felt,
-    Assembler, DefaultHost, ExecutionClaim, ExecutionProof, HashFunction, KernelDescriptor,
-    Processor, Program, Prover, StackInputs, StackOutputs, Verifier, WitnessOutput, Word,
+    bytes40_to_canonical_digest, payload_hash_to_bfes, zk_to_digest, AOCL_TREE_DEPTH,
 };
 use serde::{Deserialize, Serialize};
 use skerv_core::{
-    Hash, EXACT_MAX_SUPPLY, MAX_STARK_PROOF_SIZE, MIN_OUTPUT_UNLOCK_OFFSET, TX_INPUT_COUNT,
-    TX_OUTPUT_COUNT,
+    Hash, ZkDigest, EXACT_MAX_SUPPLY, MAX_STARK_PROOF_SIZE, MIN_OUTPUT_UNLOCK_OFFSET,
+    TX_INPUT_COUNT, TX_OUTPUT_COUNT,
 };
 use std::sync::OnceLock;
 use thiserror::Error;
+use triton_vm::prelude::*;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Canonical Miden Assembly transaction verification program (`SKERV_TX_PROGRAM`):
-/// - 48-round CSPRNG trace blinding across stack, memory, bitwise, Eidos hasher, plus
-///   2 random depth-40 Merkle verifications.
-/// - Branchless `verify_input` via `cdropw`.
-/// - Exact `EXACT_MAX_SUPPLY` bounds (`MAX_SUPPLY_LO = 1496774576`, `MAX_SUPPLY_HI = 488944`).
-/// - Nullifiers bound to `aocl_leaf_index`.
-/// - Output maturity check (`anchor_height + 26 <= out.unlock_height`).
-const SKERV_TX_MASM: &str = r#"
-use miden::core::math::u64
-use miden::core::sys
+/// Upper bound on `anchor_height` (`2^60`) guaranteeing `anchor_height + MIN_OUTPUT_UNLOCK_OFFSET`
+/// cannot wrap modulo the Goldilocks prime `2^64 - 2^32 + 1`.
+const MAX_ANCHOR_HEIGHT: u64 = 1u64 << 60;
 
-const MAX_SUPPLY_LO = 1496774576
-const MAX_SUPPLY_HI = 488944
+/// Leaf-level node offset (`2^31`) for Depth-31 `merkle_step` (`node_index = 2^31 + leaf_index`).
+const DEPTH31_NODE_OFFSET: u64 = 1u64 << AOCL_TREE_DEPTH;
 
-# Full-width CSPRNG trace blinding (48 rounds across s[0..15], memory, Eidos hasher,
-# u32 bitwise/And8, plus 2 random depth-40 Merkle verifications = 80 random node_index rows).
-proc blind_trace
-    repeat.48
-        adv_pushw adv_pushw adv_pushw adv_pushw
-        mem_storew_le.48
-        swapw
-        mem_storew_le.52
-        hdword
-        hdword
-        mem_loadw_le.48
-        hdword
-        adv_push adv_push u32and adv_push u32xor drop
-        dropw
-    end
-    repeat.2
-        adv_pushw
-        adv_push
-        push.40
-        adv_pushw
-        mtree_verify
-        dropw drop drop dropw
-    end
-end
+/// Proof format version for Triton VM 9.1.0 (160-bit security, formal ZK).
+pub const STARK_PROOF_VERSION: u16 = 6;
 
-# Asserts top [val_lo, val_hi] are valid u32 limbs and val <= EXACT_MAX_SUPPLY.
-# Preserves [val_lo, val_hi] on stack.
-proc assert_valid_amount
-    u32assert2
-    dup.1 dup.1
-    push.MAX_SUPPLY_HI push.MAX_SUPPLY_LO
-    exec.u64::lte
-    assert
-end
-
-# Reads output witness from Advice Tape, enforces output maturity
-# (anchor_height + MIN_OUTPUT_UNLOCK_OFFSET(26) <= unlock_height) and range bounds,
-# and leaves [out_commit(4), amt_lo, amt_hi] on stack.
-proc build_output
-    adv_pushw
-    movdn.3 movdn.3
-    u32assert2
-    # Assert anchor_height + 26 <= out.unlock_height (zero overflow)
-    padw mem_loadw_le.4
-    movdn.3 movdn.3 drop drop
-    push.0 push.26
-    exec.u64::overflowing_add
-    assertz
-    dup.3 dup.3
-    exec.u64::lte
-    assert
-    movdn.3 movdn.3
-    exec.assert_valid_amount
-    dup.1 dup.1
-    movdn.5 movdn.5
-    adv_pushw
-    swapw
-    hdword
-    adv_pushw
-    swapw
-    hdword
-end
-
-# 100% BRANCHLESS constant-cycle verification of one input (real or zero-value dummy).
-# Leaves [nullifier(4), amt_lo, amt_hi] on stack with identical trace heights regardless of is_dummy!
-proc verify_input
-    # 1. Read [is_dummy, leaf_lo, leaf_hi, 0] -> mem[44]
-    adv_pushw
-    mem_storew_le.44
-    # Enforce is_dummy in {0, 1}
-    dup push.0 eq swap dup push.1 eq movup.2 or assert
-    drop
-    # Enforce valid u32 limbs, leaf_hi < 256 (leaf_idx < 2^40), AND pad == 0 (mem[47] == 0)!
-    u32assert2
-    dup.1 push.4294967040 u32and assertz
-    drop drop assertz
-
-    # 2. Read [amt_lo, amt_hi, unlock_lo, unlock_hi]
-    adv_pushw
-    exec.assert_valid_amount
-    # Enforce is_dummy == 1 => amt_lo == 0 AND amt_hi == 0 branchlessly
-    padw mem_loadw_le.44
-    movdn.3 drop drop drop
-    dup dup.2 mul assertz
-    dup.2 mul assertz
-    # Check maturity: unlock_height <= anchor_height (mem[4])
-    movup.3 movup.3
-    u32assert2
-    dup.1 dup.1
-    padw mem_loadw_le.4
-    movdn.3 movdn.3 drop drop
-    exec.u64::lte
-    assert
-    movup.3 movup.3
-    mem_storew_le.28 dropw
-
-    # 3. Ownership & note commitment opening (identical for real and dummy)
-    adv_pushw
-    mem_storew_le.32
-    push.0.0.0.1
-    hdword
-    adv_pushw
-    swapw
-    hdword
-    padw mem_loadw_le.28
-    hdword
-    adv_pushw
-    mem_storew_le.52
-    swapw
-    hdword
-    mem_storew_le.36 dropw
-
-    # 4. Branchless Depth-40 Merkle verification via cdropw:
-    #    select anchor_root (mem[0]) if is_dummy == 0, or dummy_root from advice if is_dummy == 1.
-    padw mem_loadw_le.0
-    adv_pushw
-    padw mem_loadw_le.44 movdn.3 drop drop drop
-    cdropw
-    # Reconstruct leaf_idx = leaf_lo + leaf_hi * 2^32
-    padw mem_loadw_le.44
-    drop movup.2 drop
-    swap push.4294967296 mul add
-    push.40
-    padw mem_loadw_le.36
-    mtree_verify
-    dropw drop drop dropw
-
-    # 5. Faerie-Gold-proof real nullifier binding leaf_index:
-    #    real_nf = hdword(hdword(DOM_NULLIFIER, hdword(commit, [leaf_lo, leaf_hi, 0, 0])), spend_secret)
-    padw mem_loadw_le.44
-    drop push.0 movdn.2
-    padw mem_loadw_le.36
-    hdword
-    push.0.0.0.3
-    hdword
-    padw mem_loadw_le.32
-    swapw
-    hdword
-
-    # 6. Dummy nullifier: hdword(DOM_DUMMY_NULL, randomness)
-    padw mem_loadw_le.52
-    push.0.0.0.4
-    hdword
-
-    # 7. Branchless nullifier select: dummy_nf if is_dummy == 1, real_nf if is_dummy == 0
-    padw mem_loadw_le.44 movdn.3 drop drop drop
-    cdropw
-
-    # 8. Restore [amt_lo, amt_hi] below nullifier(4)
-    padw mem_loadw_le.28
-    movdn.3 movdn.3 drop drop
-    movdn.5 movdn.5
-end
-
-begin
-    # 0. Full-width CSPRNG trace blinding
-    exec.blind_trace
-
-    # 1. Anchor root -> mem[0]
-    adv_pushw
-    mem_storew_le.0 dropw
-
-    # 2. [anchor_h_lo, anchor_h_hi, fee_lo, fee_hi] -> validate limbs + fee <= MAX_SUPPLY -> mem[4]
-    adv_pushw
-    u32assert2
-    movup.3 movup.3
-    exec.assert_valid_amount
-    movup.3 movup.3
-    mem_storew_le.4 dropw
-
-    # 3. Output ciphertext payload digest (non-malleability binding) -> mem[40]
-    adv_pushw
-    mem_storew_le.40 dropw
-
-    # 4. Input 0 -> nullifier_0 at mem[8]
-    exec.verify_input
-    mem_storew_le.8 dropw
-
-    # 5. Input 1 -> nullifier_1 at mem[12], accumulate in0 + in1 with zero overflow
-    exec.verify_input
-    mem_storew_le.12 dropw
-    exec.u64::overflowing_add
-    assertz
-    push.0.0 movdn.3 movdn.3
-    mem_storew_le.24 dropw
-
-    # 6. Output 0 -> out_commit_0 at mem[16]
-    exec.build_output
-    mem_storew_le.16 dropw
-
-    # 7. Output 1 -> out_commit_1 at mem[20], accumulate out0 + out1 + fee with zero overflow
-    exec.build_output
-    mem_storew_le.20 dropw
-    exec.u64::overflowing_add
-    assertz
-    padw mem_loadw_le.4
-    drop drop
-    exec.u64::overflowing_add
-    assertz
-
-    # 8. Strict Value Conservation: in0 + in1 == out0 + out1 + fee
-    padw mem_loadw_le.24
-    movdn.3 movdn.3 drop drop
-    exec.u64::eq
-    assert
-
-    # 9. Assert nullifier_0 != nullifier_1 AND out_commit_0 != out_commit_1, then compute
-    #    canonical public_inputs_hash binding outputs_payload_word (mem[40]) on StackOutputs!
-    padw mem_loadw_le.12
-    padw mem_loadw_le.8
-    eqw
-    assertz
-    hdword
-    padw mem_loadw_le.4
-    padw mem_loadw_le.0
-    hdword
-    hdword
-    padw mem_loadw_le.20
-    padw mem_loadw_le.16
-    eqw
-    assertz
-    hdword
-    padw mem_loadw_le.40
-    swapw
-    hdword
-    swapw
-    hdword
-    exec.sys::truncate_stack
-end
-"#;
-
-/// Lazily compiled canonical `SKERV_TX_PROGRAM`.
+/// Lazily compiled canonical Triton VM transaction verification program (`SKERV_TX_PROGRAM`).
 pub fn skerv_tx_program() -> &'static Program {
     static PROGRAM: OnceLock<Program> = OnceLock::new();
     PROGRAM.get_or_init(|| {
-        let mut asm = Assembler::default();
-        asm.link_package(CoreLibrary::default().package(), Linkage::Static)
-            .expect("failed to link Miden CoreLibrary");
-        asm.assemble_program("skerv_tx", SKERV_TX_MASM)
-            .expect("failed to assemble SKERV_TX_MASM")
-            .unwrap_program()
+        let merkle_steps_31 = triton_asm![merkle_step; 31];
+        triton_program! {
+            // 1. Read public inputs from Claim::input into RAM:
+            //    ram[0..=4]   = anchor_root
+            //    ram[5]       = anchor_height
+            //    ram[6]       = fee
+            //    ram[10..=14] = pub_nullifier_0
+            //    ram[15..=19] = pub_nullifier_1
+            //    ram[20..=24] = pub_out_commit_0
+            //    ram[25..=29] = pub_out_commit_1
+            read_io 5 push 0 write_mem 5 pop 1
+            read_io 1 push 5 write_mem 1 pop 1
+            read_io 1 push 6 write_mem 1 pop 1
+            read_io 5 push 10 write_mem 5 pop 1
+            read_io 5 push 15 write_mem 5 pop 1
+            read_io 5 push 20 write_mem 5 pop 1
+            read_io 5 push 25 write_mem 5 pop 1
+            // Read 8 lossless u32 elements of outputs_payload_hash (256 bits)
+            read_io 5 pop 5
+            read_io 3 pop 3
+
+            // 2. Validate anchor_height <= 2^60 and fee <= EXACT_MAX_SUPPLY
+            push 5 read_mem 1 pop 1
+            push {MAX_ANCHOR_HEIGHT}
+            call assert_u64_le
+
+            push 6 read_mem 1 pop 1
+            push {EXACT_MAX_SUPPLY}
+            call assert_u64_le
+
+            // Initialize in_sum (ram[40]) = 0, out_sum (ram[41]) = fee
+            push 0 push 40 write_mem 1 pop 1
+            push 6 read_mem 1 pop 1 push 41 write_mem 1 pop 1
+
+            // 3. Branchlessly verify Input 0 and Input 1 against pub_nullifier_0 and pub_nullifier_1
+            call verify_input
+            push 14 read_mem 5 pop 1 assert_vector pop 5
+
+            call verify_input
+            push 19 read_mem 5 pop 1 assert_vector pop 5
+
+            // 4. Verify Output 0 and Output 1 against pub_out_commit_0 and pub_out_commit_1
+            call verify_output
+            push 24 read_mem 5 pop 1 assert_vector pop 5
+
+            call verify_output
+            push 29 read_mem 5 pop 1 assert_vector pop 5
+
+            // 5. Value conservation: in0 + in1 == out0 + out1 + fee
+            push 40 read_mem 1 pop 1
+            push 41 read_mem 1 pop 1
+            eq assert
+
+            // 6. Distinct nullifiers (nullifier_0 != nullifier_1)
+            push 19 read_mem 5 pop 1
+            push 14 read_mem 5 pop 1
+            call assert_digests_ne
+
+            // 7. Distinct output commitments (out_commit_0 != out_commit_1)
+            push 29 read_mem 5 pop 1
+            push 24 read_mem 5 pop 1
+            call assert_digests_ne
+
+            halt
+
+            // Assert unsigned 64-bit a <= b (for any canonical Goldilocks elements a, b < P).
+            // Stack before: _ a b
+            // Stack after:  _
+            assert_u64_le:
+                split
+                pick 2
+                split
+                dup 3
+                dup 2
+                lt
+                swap 4
+                pick 2
+                eq
+                swap 2
+                lt
+                push 0 eq
+                mul
+                add
+                assert
+                return
+
+            // Assert two 5-element Tip5 digests on stack are not equal.
+            // Stack before: _ b4 b3 b2 b1 b0 a4 a3 a2 a1 a0
+            // Stack after:  _
+            assert_digests_ne:
+                pick 5 eq place 8
+                pick 4 eq place 6
+                pick 3 eq place 4
+                pick 2 eq place 2
+                eq
+                mul mul mul mul
+                push 0 eq assert
+                return
+
+            // Constant-path verification of one input (real or zero-value dummy).
+            // Returns selected 5-element nullifier on stack: _ sel4 sel3 sel2 sel1 sel0.
+            verify_input:
+                // Divine [unlock_height, amount, leaf_index, is_dummy] -> ram[50..=53]
+                divine 4 push 50 write_mem 4 pop 1
+
+                // Enforce is_dummy in {0, 1} via is_dummy * (is_dummy - 1) == 0
+                push 50 read_mem 1 pop 1
+                dup 0 push -1 add mul push 0 eq assert
+
+                // Enforce leaf_index < 2^31 (hi == 0 && lo < 2^31)
+                push 51 read_mem 1 pop 1 split
+                swap 1 push 0 eq assert
+                push {DEPTH31_NODE_OFFSET} swap 1 lt assert
+
+                // Enforce amount <= EXACT_MAX_SUPPLY
+                push 52 read_mem 1 pop 1
+                push {EXACT_MAX_SUPPLY}
+                call assert_u64_le
+
+                // Enforce is_dummy == 1 => amount == 0
+                push 50 read_mem 1 pop 1
+                push 52 read_mem 1 pop 1
+                mul push 0 eq assert
+
+                // Enforce input maturity: unlock_height <= anchor_height
+                push 53 read_mem 1 pop 1
+                push 5 read_mem 1 pop 1
+                call assert_u64_le
+
+                // Accumulate in_sum += amount
+                push 40 read_mem 1 pop 1
+                push 52 read_mem 1 pop 1
+                add push 40 write_mem 1 pop 1
+
+                // Ownership: owner_pk = Tip5(Tip5(DOM_SPEND_ROOT, spend_secret), one_time_salt)
+                divine 5                                    // one_time_salt
+                divine 5 push 55 write_mem 5 pop 1          // spend_secret -> ram[55..=59]
+                push 59 read_mem 5 pop 1
+                push 0 push 0 push 0 push 0 push 1
+                hash                                        // spend_root
+                hash                                        // owner_pk
+
+                // Note commitment: Tip5(Tip5([amount, unlock_height, 0, 0, 0], owner_pk), randomness)
+                push 0 push 0 push 0
+                push 53 read_mem 1 pop 1
+                push 52 read_mem 1 pop 1
+                hash                                        // inner
+                push 65 write_mem 5 pop 1
+                divine 5 push 60 write_mem 5 pop 1          // randomness -> ram[60..=64]
+                push 64 read_mem 5 pop 1
+                push 69 read_mem 5 pop 1
+                hash                                        // in_commit
+                push 65 write_mem 5 pop 1
+
+                // Branchless Depth-31 Merkle membership (31 unrolled merkle_steps)
+                push 50 read_mem 1 pop 1 push 0 eq          // not_dummy = (is_dummy == 0)
+                push 51 read_mem 1 pop 1 addi {DEPTH31_NODE_OFFSET}
+                push 69 read_mem 5 pop 1
+                {&merkle_steps_31}
+
+                // Stack: _ not_dummy 1 r4 r3 r2 r1 r0
+                // Check not_dummy * (r_k - anchor_root[k]) == 0 for k = 0..5
+                push 0 read_mem 1 pop 1 push -1 mul add dup 6 mul push 0 eq assert
+                push 1 read_mem 1 pop 1 push -1 mul add dup 5 mul push 0 eq assert
+                push 2 read_mem 1 pop 1 push -1 mul add dup 4 mul push 0 eq assert
+                push 3 read_mem 1 pop 1 push -1 mul add dup 3 mul push 0 eq assert
+                push 4 read_mem 1 pop 1 push -1 mul add dup 2 mul push 0 eq assert
+                assert pop 1
+
+                // Real nullifier: Tip5(Tip5(DOM_NULLIFIER, Tip5(commit, [leaf_idx,0,0,0,0])), spend_secret)
+                push 0 push 0 push 0 push 0
+                push 51 read_mem 1 pop 1
+                push 69 read_mem 5 pop 1
+                hash
+                push 0 push 0 push 0 push 0 push 3
+                hash
+                push 75 write_mem 5 pop 1
+                push 59 read_mem 5 pop 1
+                push 79 read_mem 5 pop 1
+                hash
+                push 75 write_mem 5 pop 1
+
+                // Dummy nullifier: Tip5(DOM_DUMMY_NULL, randomness)
+                push 64 read_mem 5 pop 1
+                push 0 push 0 push 0 push 0 push 4
+                hash
+                push 80 write_mem 5 pop 1
+
+                // Branchless nullifier select: sel_k = real_k + is_dummy * (dummy_k - real_k)
+                push 50 read_mem 1 pop 1
+                push 79 read_mem 1 pop 1 push 84 read_mem 1 pop 1 dup 1 push -1 mul add dup 2 mul add
+                push 78 read_mem 1 pop 1 push 83 read_mem 1 pop 1 dup 1 push -1 mul add dup 3 mul add
+                push 77 read_mem 1 pop 1 push 82 read_mem 1 pop 1 dup 1 push -1 mul add dup 4 mul add
+                push 76 read_mem 1 pop 1 push 81 read_mem 1 pop 1 dup 1 push -1 mul add dup 5 mul add
+                push 75 read_mem 1 pop 1 push 80 read_mem 1 pop 1 dup 1 push -1 mul add dup 6 mul add
+                pick 5 pop 1
+                return
+
+            // Verify one output note and return its 5-element commitment on stack.
+            verify_output:
+                // Divine [unlock_height, amount] -> ram[52]=amount, ram[53]=unlock_height
+                divine 2 push 52 write_mem 2 pop 1
+
+                // Enforce amount <= EXACT_MAX_SUPPLY
+                push 52 read_mem 1 pop 1
+                push {EXACT_MAX_SUPPLY}
+                call assert_u64_le
+
+                // Accumulate out_sum += amount
+                push 41 read_mem 1 pop 1
+                push 52 read_mem 1 pop 1
+                add push 41 write_mem 1 pop 1
+
+                // Enforce output maturity: anchor_height + MIN_OUTPUT_UNLOCK_OFFSET <= unlock_height
+                push 5 read_mem 1 pop 1
+                addi {MIN_OUTPUT_UNLOCK_OFFSET}
+                push 53 read_mem 1 pop 1
+                call assert_u64_le
+
+                // Output commitment: Tip5(Tip5([amount, unlock_height, 0, 0, 0], owner_pk), randomness)
+                divine 5                                    // randomness
+                divine 5                                    // owner_pk
+                push 0 push 0 push 0
+                push 53 read_mem 1 pop 1
+                push 52 read_mem 1 pop 1
+                hash
+                hash
+                return
+        }
     })
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StarkError {
-    #[error("hidden inflation / value conservation violation: inputs ({in_sum}) != outputs + fee ({out_sum})")]
+    #[error("value conservation violation: inputs ({in_sum}) != outputs + fee ({out_sum})")]
     ValueConservationFailed { in_sum: u128, out_sum: u128 },
     #[error("range proof violation: amount {amount} exceeds max supply {max}")]
     RangeCheckFailed { amount: u64, max: u64 },
@@ -314,9 +291,9 @@ pub enum StarkError {
     },
     #[error("non-canonical field element in public inputs")]
     NonCanonicalPublicInputs,
-    #[error("ZK-STARK execution or proving failed: {0}")]
+    #[error("STARK execution or proving failed: {0}")]
     ProvingFailed(String),
-    #[error("invalid or tampered ZK-STARK proof")]
+    #[error("invalid or tampered STARK proof")]
     InvalidProof,
     #[error("proof serialization error")]
     SerializationError,
@@ -329,63 +306,76 @@ pub struct NoteWitness {
     pub is_dummy: bool,
     pub amount: u64,
     pub unlock_height: u64,
-    pub randomness: [u8; 32],
+    pub randomness: ZkDigest,
     #[zeroize(skip)]
-    pub owner_pk: Hash,
+    pub owner_pk: ZkDigest,
     /// Master canonical spend secret (proven in-circuit for real inputs).
-    pub spend_secret: [u8; 32],
+    pub spend_secret: ZkDigest,
     /// Stealth one-time salt used to derive `owner_pk` from `spend_root`.
-    pub one_time_salt: [u8; 32],
-    /// Leaf index in the Depth-40 commitment tree (for real inputs).
+    pub one_time_salt: ZkDigest,
+    /// Leaf index in the Depth-31 commitment tree (for real inputs).
     pub aocl_leaf_index: u64,
 }
 
 impl NoteWitness {
     /// Construct a zero-value dummy input witness using canonical `dummy_randomness`.
-    pub fn dummy_with_randomness(dummy_randomness: [u8; 32]) -> Self {
+    pub fn dummy_with_randomness(dummy_randomness: ZkDigest) -> Self {
         Self {
             is_dummy: true,
             amount: 0,
             unlock_height: 0,
             randomness: dummy_randomness,
-            owner_pk: Hash::ZERO,
-            spend_secret: [0u8; 32],
-            one_time_salt: [0u8; 32],
+            owner_pk: ZkDigest::ZERO,
+            spend_secret: ZkDigest::ZERO,
+            one_time_salt: ZkDigest::ZERO,
             aocl_leaf_index: 0,
         }
     }
 }
 
-/// Public inputs cryptographically verified on Miden VM's `StackOutputs`.
+/// Public inputs cryptographically bound in Triton VM's `Claim::input`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TxPublicInputs {
-    pub anchor_root: Hash,
+    pub anchor_root: ZkDigest,
     pub anchor_height: u64,
-    pub nullifier_commitments: [Hash; TX_INPUT_COUNT],
-    pub output_commitments: [Hash; TX_OUTPUT_COUNT],
+    pub nullifier_commitments: [ZkDigest; TX_INPUT_COUNT],
+    pub output_commitments: [ZkDigest; TX_OUTPUT_COUNT],
     /// BLAKE3 digest over all output ML-KEM-1024 ciphertexts, view tags, nonces, and encrypted notes.
     pub outputs_payload_hash: Hash,
     pub fee: u64,
 }
 
-impl TxPublicInputs {
-    /// Compute the canonical 4-Felt `StackOutputs` expected from `SKERV_TX_PROGRAM`.
-    pub fn expected_stack_outputs(&self) -> Result<StackOutputs, StarkError> {
-        let anchor_w = hash_to_word(&self.anchor_root).ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let n0 = hash_to_word(&self.nullifier_commitments[0])
-            .ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let n1 = hash_to_word(&self.nullifier_commitments[1])
-            .ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let o0 = hash_to_word(&self.output_commitments[0])
-            .ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let o1 = hash_to_word(&self.output_commitments[1])
-            .ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let payload_w = bytes_to_canonical_word(&self.outputs_payload_hash.0);
+fn push_digest_rev(buf: &mut Vec<BFieldElement>, d: Digest) {
+    buf.extend_from_slice(&d.reversed().values());
+}
 
-        let pub_word =
-            zk_public_inputs_hash(anchor_w, self.anchor_height, self.fee, n0, n1, o0, o1, payload_w);
-        StackOutputs::new(&[pub_word[0], pub_word[1], pub_word[2], pub_word[3]])
-            .map_err(|_| StarkError::NonCanonicalPublicInputs)
+impl TxPublicInputs {
+    /// Build the canonical Triton VM `Claim` deterministically from public transaction fields.
+    pub fn to_claim(&self) -> Result<Claim, StarkError> {
+        if self.anchor_height > MAX_ANCHOR_HEIGHT || self.fee > EXACT_MAX_SUPPLY {
+            return Err(StarkError::NonCanonicalPublicInputs);
+        }
+        let anchor_d = zk_to_digest(&self.anchor_root).ok_or(StarkError::NonCanonicalPublicInputs)?;
+        let n0 = zk_to_digest(&self.nullifier_commitments[0])
+            .ok_or(StarkError::NonCanonicalPublicInputs)?;
+        let n1 = zk_to_digest(&self.nullifier_commitments[1])
+            .ok_or(StarkError::NonCanonicalPublicInputs)?;
+        let o0 = zk_to_digest(&self.output_commitments[0])
+            .ok_or(StarkError::NonCanonicalPublicInputs)?;
+        let o1 = zk_to_digest(&self.output_commitments[1])
+            .ok_or(StarkError::NonCanonicalPublicInputs)?;
+
+        let mut pub_tokens = Vec::with_capacity(35);
+        push_digest_rev(&mut pub_tokens, anchor_d);
+        pub_tokens.push(BFieldElement::new(self.anchor_height));
+        pub_tokens.push(BFieldElement::new(self.fee));
+        push_digest_rev(&mut pub_tokens, n0);
+        push_digest_rev(&mut pub_tokens, n1);
+        push_digest_rev(&mut pub_tokens, o0);
+        push_digest_rev(&mut pub_tokens, o1);
+        pub_tokens.extend_from_slice(&payload_hash_to_bfes(&self.outputs_payload_hash));
+
+        Ok(Claim::about_program(skerv_tx_program()).with_input(pub_tokens))
     }
 }
 
@@ -397,12 +387,35 @@ pub struct TxWitness {
     pub fee: u64,
 }
 
-/// Serialized Miden VM BLAKE3-256 FRI ZK-STARK proof.
+/// Serialized Triton VM 9.1.0 zero-knowledge STARK proof (160-bit conjectured security).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StarkProof {
     pub version: u16,
-    /// Raw serialized Miden `ExecutionProof` bytes (Plonky3 FRI over mandatory BLAKE3-256).
-    pub miden_proof: Vec<u8>,
+    /// Canonical 8-byte little-endian Goldilocks encoding of `triton_vm::Proof`.
+    pub triton_proof: Vec<u8>,
+}
+
+fn encode_triton_proof(proof: &Proof) -> Vec<u8> {
+    let mut out = Vec::with_capacity(proof.0.len() * 8);
+    for elem in &proof.0 {
+        out.extend_from_slice(&elem.value().to_le_bytes());
+    }
+    out
+}
+
+fn decode_triton_proof(bytes: &[u8]) -> Result<Proof, StarkError> {
+    if bytes.is_empty() || bytes.len() > MAX_STARK_PROOF_SIZE || bytes.len() % 8 != 0 {
+        return Err(StarkError::InvalidProof);
+    }
+    let mut elems = Vec::with_capacity(bytes.len() / 8);
+    for chunk in bytes.chunks_exact(8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        if v >= BFieldElement::P {
+            return Err(StarkError::InvalidProof);
+        }
+        elems.push(BFieldElement::new(v));
+    }
+    Ok(Proof(elems))
 }
 
 impl StarkProof {
@@ -418,81 +431,41 @@ impl StarkProof {
         let cfg = bincode::config::standard().with_limit::<MAX_STARK_PROOF_SIZE>();
         let (proof, read): (Self, usize) =
             bincode::serde::decode_from_slice(bytes, cfg).map_err(|_| StarkError::InvalidProof)?;
-        if read != bytes.len() || proof.miden_proof.len() > MAX_STARK_PROOF_SIZE {
+        if read != bytes.len() || proof.triton_proof.len() > MAX_STARK_PROOF_SIZE {
             return Err(StarkError::InvalidProof);
         }
         Ok(proof)
     }
 }
 
-fn push_word_adv(tape: &mut Vec<Felt>, w: Word) {
-    tape.push(w[0]);
-    tape.push(w[1]);
-    tape.push(w[2]);
-    tape.push(w[3]);
+fn random_digest() -> Result<Digest, StarkError> {
+    let mut raw = [0u8; 40];
+    getrandom::fill(&mut raw).map_err(|_| StarkError::ProvingFailed("OS CSPRNG failure".into()))?;
+    let d = bytes40_to_canonical_digest(&raw);
+    raw.zeroize();
+    Ok(d)
 }
 
-fn random_felt() -> Result<Felt, StarkError> {
-    let mut buf = [0u8; 8];
-    loop {
-        getrandom::fill(&mut buf)
-            .map_err(|_| StarkError::ProvingFailed("OS CSPRNG failure".into()))?;
-        if let Ok(f) = Felt::new(u64::from_le_bytes(buf)) {
-            return Ok(f);
-        }
-    }
-}
-
-fn random_word() -> Result<Word, StarkError> {
-    Ok(Word::new([
-        random_felt()?,
-        random_felt()?,
-        random_felt()?,
-        random_felt()?,
-    ]))
-}
-
-fn random_u32_felt() -> Result<Felt, StarkError> {
+fn random_u31() -> Result<u64, StarkError> {
     let mut buf = [0u8; 4];
-    getrandom::fill(&mut buf)
-        .map_err(|_| StarkError::ProvingFailed("OS CSPRNG failure".into()))?;
-    Ok(Felt::new_unchecked(u32::from_le_bytes(buf) as u64))
-}
-
-fn random_u40() -> Result<u64, StarkError> {
-    let mut buf = [0u8; 8];
-    getrandom::fill(&mut buf)
-        .map_err(|_| StarkError::ProvingFailed("OS CSPRNG failure".into()))?;
-    Ok(u64::from_le_bytes(buf) & ((1u64 << AOCL_TREE_DEPTH) - 1))
-}
-
-fn add_random_merkle_path(
-    store: &mut MerkleStore,
-    leaf_index: u64,
-    leaf: Word,
-) -> Result<Word, StarkError> {
-    let mut siblings = Vec::with_capacity(AOCL_TREE_DEPTH as usize);
-    for _ in 0..AOCL_TREE_DEPTH {
-        siblings.push(random_word()?);
-    }
-    store
-        .add_merkle_path(leaf_index, leaf, MerklePath::new(siblings))
-        .map_err(|e| StarkError::ProvingFailed(format!("failed to build blinding Merkle path: {e}")))
+    getrandom::fill(&mut buf).map_err(|_| StarkError::ProvingFailed("OS CSPRNG failure".into()))?;
+    Ok((u32::from_le_bytes(buf) & 0x7FFF_FFFF) as u64)
 }
 
 pub struct StarkProver;
 pub struct StarkVerifier;
 
 impl StarkProver {
-    /// Execute `SKERV_TX_PROGRAM` inside Miden VM with trace blinding, secret `witness`,
-    /// and `merkle_store` to generate a post-quantum BLAKE3-256 FRI ZK-STARK proof.
+    /// Execute `SKERV_TX_PROGRAM` inside Triton VM `9.1.0` (`Stark::default()` = 160-bit security,
+    /// formal cryptographic zero-knowledge) to prove a 2-in / 2-out transaction.
     pub fn prove(
         public_inputs: &TxPublicInputs,
         witness: &TxWitness,
-        mut merkle_store: MerkleStore,
+        input_auth_paths: [Option<AoclAuthPath>; TX_INPUT_COUNT],
     ) -> Result<StarkProof, StarkError> {
-        // Fast pre-flight checks for descriptive errors (all constraints are also
-        // enforced inside SKERV_TX_PROGRAM by Miden VM).
+        if public_inputs.anchor_height > MAX_ANCHOR_HEIGHT {
+            return Err(StarkError::NonCanonicalPublicInputs);
+        }
         for inp in &witness.inputs {
             if inp.is_dummy && inp.amount != 0 {
                 return Err(StarkError::RangeCheckFailed {
@@ -511,6 +484,11 @@ impl StarkProver {
                     unlock_height: inp.unlock_height,
                     anchor_height: public_inputs.anchor_height,
                 });
+            }
+            if !inp.is_dummy && inp.aocl_leaf_index >= DEPTH31_NODE_OFFSET {
+                return Err(StarkError::ProvingFailed(
+                    "input leaf index exceeds Depth-31 capacity".into(),
+                ));
             }
         }
         let min_out_unlock = public_inputs
@@ -544,126 +522,120 @@ impl StarkProver {
             return Err(StarkError::ValueConservationFailed { in_sum, out_sum });
         }
 
-        let anchor_w =
-            hash_to_word(&public_inputs.anchor_root).ok_or(StarkError::NonCanonicalPublicInputs)?;
-        let expected_outputs = public_inputs.expected_stack_outputs()?;
-        let payload_w = bytes_to_canonical_word(&public_inputs.outputs_payload_hash.0);
+        let claim = public_inputs.to_claim()?;
+        let mut secret_tokens: Vec<BFieldElement> = Vec::with_capacity(64);
+        let mut secret_digests: Vec<Digest> = Vec::with_capacity((AOCL_TREE_DEPTH as usize) * 2);
 
-        // Populate zero-knowledge Advice Tape starting with full-width CSPRNG blinding!
-        let mut tape: Vec<Felt> = Vec::with_capacity(1024);
-
-        // 0a. 48 rounds x (4 random words + 3 random u32 Felts) for `blind_trace`
-        for _ in 0..48 {
-            for _ in 0..4 {
-                push_word_adv(&mut tape, random_word()?);
-            }
-            tape.push(random_u32_felt()?);
-            tape.push(random_u32_felt()?);
-            tape.push(random_u32_felt()?);
-        }
-        // 0b. 2 random depth-40 Merkle verifications (80 random node_index rows)
-        for _ in 0..2 {
-            let rand_idx = random_u40()?;
-            let rand_leaf = random_word()?;
-            let rand_root = add_random_merkle_path(&mut merkle_store, rand_idx, rand_leaf)?;
-            push_word_adv(&mut tape, rand_root);
-            tape.push(Felt::new_unchecked(rand_idx));
-            push_word_adv(&mut tape, rand_leaf);
-        }
-
-        // 1-3. Public anchor root, [anchor_height, fee], and outputs payload digest
-        push_word_adv(&mut tape, anchor_w);
-        let (ah_lo, ah_hi) = split_u64(public_inputs.anchor_height);
-        let (f_lo, f_hi) = split_u64(public_inputs.fee);
-        push_word_adv(&mut tape, word_from_u64s([ah_lo, ah_hi, f_lo, f_hi]));
-        push_word_adv(&mut tape, payload_w);
-
-        // 4-5. Branchless inputs (identical witness shape and cycle count for real & dummy!)
-        for inp in &witness.inputs {
+        // Populate secret input witnesses and Depth-31 Merkle sibling digests
+        for (inp, path_opt) in witness.inputs.iter().zip(input_auth_paths.into_iter()) {
             if inp.is_dummy {
-                let dummy_idx = random_u40()?;
-                let (l_lo, l_hi) = split_u64(dummy_idx);
-                push_word_adv(&mut tape, word_from_u64s([1, l_lo, l_hi, 0]));
-                push_word_adv(&mut tape, word_from_u64s([0, 0, 0, 0]));
-                let dummy_sk = random_word()?;
-                let dummy_salt = random_word()?;
-                let dummy_rand = bytes_to_canonical_word(&inp.randomness);
-                let dummy_sr = zk_spend_root(dummy_sk);
-                let dummy_pk = zk_owner_pk(dummy_sr, dummy_salt);
-                let dummy_commit = zk_note_commitment(0, 0, dummy_pk, dummy_rand);
-                let dummy_root =
-                    add_random_merkle_path(&mut merkle_store, dummy_idx, dummy_commit)?;
-                push_word_adv(&mut tape, dummy_sk);
-                push_word_adv(&mut tape, dummy_salt);
-                push_word_adv(&mut tape, dummy_rand);
-                push_word_adv(&mut tape, dummy_root);
+                let dummy_idx = random_u31()?;
+                secret_tokens.push(BFieldElement::new(0)); // unlock_height
+                secret_tokens.push(BFieldElement::new(0)); // amount
+                secret_tokens.push(BFieldElement::new(dummy_idx)); // leaf_index
+                secret_tokens.push(BFieldElement::new(1)); // is_dummy = 1
+
+                let dummy_salt = random_digest()?;
+                let dummy_sk = random_digest()?;
+                let dummy_rand = zk_to_digest(&inp.randomness)
+                    .ok_or_else(|| StarkError::ProvingFailed("non-canonical dummy randomness".into()))?;
+                push_digest_rev(&mut secret_tokens, dummy_salt);
+                push_digest_rev(&mut secret_tokens, dummy_sk);
+                push_digest_rev(&mut secret_tokens, dummy_rand);
+
+                for _ in 0..AOCL_TREE_DEPTH {
+                    secret_digests.push(random_digest()?);
+                }
             } else {
-                let (l_lo, l_hi) = split_u64(inp.aocl_leaf_index);
-                push_word_adv(&mut tape, word_from_u64s([0, l_lo, l_hi, 0]));
-                let (a_lo, a_hi) = split_u64(inp.amount);
-                let (u_lo, u_hi) = split_u64(inp.unlock_height);
-                push_word_adv(&mut tape, word_from_u64s([a_lo, a_hi, u_lo, u_hi]));
-                push_word_adv(&mut tape, bytes_to_canonical_word(&inp.spend_secret));
-                push_word_adv(&mut tape, bytes_to_canonical_word(&inp.one_time_salt));
-                push_word_adv(&mut tape, bytes_to_canonical_word(&inp.randomness));
-                push_word_adv(&mut tape, anchor_w);
+                let path = path_opt.ok_or_else(|| {
+                    StarkError::ProvingFailed("missing Depth-31 auth path for real input".into())
+                })?;
+                if path.len() != AOCL_TREE_DEPTH as usize {
+                    return Err(StarkError::ProvingFailed(
+                        "invalid Depth-31 auth path length".into(),
+                    ));
+                }
+                secret_tokens.push(BFieldElement::new(inp.unlock_height));
+                secret_tokens.push(BFieldElement::new(inp.amount));
+                secret_tokens.push(BFieldElement::new(inp.aocl_leaf_index));
+                secret_tokens.push(BFieldElement::new(0)); // is_dummy = 0
+
+                let salt_d = zk_to_digest(&inp.one_time_salt)
+                    .ok_or_else(|| StarkError::ProvingFailed("non-canonical one_time_salt".into()))?;
+                let sk_d = zk_to_digest(&inp.spend_secret)
+                    .ok_or_else(|| StarkError::ProvingFailed("non-canonical spend_secret".into()))?;
+                let rand_d = zk_to_digest(&inp.randomness)
+                    .ok_or_else(|| StarkError::ProvingFailed("non-canonical input randomness".into()))?;
+                push_digest_rev(&mut secret_tokens, salt_d);
+                push_digest_rev(&mut secret_tokens, sk_d);
+                push_digest_rev(&mut secret_tokens, rand_d);
+
+                for sib in &path {
+                    let sib_d = zk_to_digest(sib)
+                        .ok_or_else(|| StarkError::ProvingFailed("non-canonical auth sibling".into()))?;
+                    secret_digests.push(sib_d);
+                }
             }
         }
 
+        // Populate secret output witnesses
         for out in &witness.outputs {
-            let (a_lo, a_hi) = split_u64(out.amount);
-            let (u_lo, u_hi) = split_u64(out.unlock_height);
-            push_word_adv(&mut tape, word_from_u64s([a_lo, a_hi, u_lo, u_hi]));
-            let pk_w = hash_to_word(&out.owner_pk)
-                .unwrap_or_else(|| bytes_to_canonical_word(&out.owner_pk.0));
-            push_word_adv(&mut tape, pk_w);
-            push_word_adv(&mut tape, bytes_to_canonical_word(&out.randomness));
+            secret_tokens.push(BFieldElement::new(out.unlock_height));
+            secret_tokens.push(BFieldElement::new(out.amount));
+            let rand_d = zk_to_digest(&out.randomness)
+                .ok_or_else(|| StarkError::ProvingFailed("non-canonical output randomness".into()))?;
+            let pk_d = zk_to_digest(&out.owner_pk)
+                .ok_or_else(|| StarkError::ProvingFailed("non-canonical output owner_pk".into()))?;
+            push_digest_rev(&mut secret_tokens, rand_d);
+            push_digest_rev(&mut secret_tokens, pk_d);
         }
 
-        let advice = AdviceInputs::default()
-            .with_stack(tape.clone().into())
-            .with_merkle_store(merkle_store);
-        for felt in &mut tape {
-            // SAFETY: `felt` is a valid mutable reference to an initialized `Felt`.
+        let non_determinism =
+            NonDeterminism::new(secret_tokens.clone()).with_digests(secret_digests.clone());
+
+        // Scrub temporary secret witness buffers from heap memory
+        for elem in &mut secret_tokens {
+            // SAFETY: `elem` is a valid mutable reference to an initialized `BFieldElement`.
             unsafe {
-                std::ptr::write_volatile(felt, Felt::new_unchecked(0));
+                std::ptr::write_volatile(elem, BFieldElement::new(0));
             }
         }
-        let mut host = DefaultHost::default();
-        let program = skerv_tx_program();
-
-        let WitnessOutput { claim, witness, .. } = Processor::new(program)
-            .with_stack_inputs(StackInputs::default())
-            .with_advice(advice)
-            .record_witness()
-            .run_sync(&mut host)
-            .map_err(|e| StarkError::ProvingFailed(format!("VM execution failed: {e}")))?;
-
-        if claim.stack_outputs() != &expected_outputs {
-            return Err(StarkError::ProvingFailed(
-                "public inputs commitment mismatch after VM execution".into(),
-            ));
+        for dig in &mut secret_digests {
+            // SAFETY: `dig` is a valid mutable reference to an initialized `Digest`.
+            unsafe {
+                std::ptr::write_volatile(dig, Digest::default());
+            }
         }
 
-        let exec_proof = Prover::new()
-            .with_hash_fn(HashFunction::Blake3_256)
-            .prove_full(witness)
-            .map_err(|e| StarkError::ProvingFailed(format!("STARK proving failed: {e}")))?;
+        let stark = Stark::default();
+        debug_assert!(stark.security_level >= 160);
+        let program = skerv_tx_program().clone();
+        let proof = triton_vm::prove(stark, &claim, program, non_determinism)
+            .map_err(|e| StarkError::ProvingFailed(format!("Triton VM proving failed: {e}")))?;
+
+        let triton_proof = encode_triton_proof(&proof);
+        if triton_proof.len() > MAX_STARK_PROOF_SIZE {
+            return Err(StarkError::ProvingFailed(format!(
+                "generated proof ({} bytes) exceeds MAX_STARK_PROOF_SIZE ({MAX_STARK_PROOF_SIZE})",
+                triton_proof.len()
+            )));
+        }
 
         Ok(StarkProof {
-            version: 5,
-            miden_proof: exec_proof.to_bytes(),
+            version: STARK_PROOF_VERSION,
+            triton_proof,
         })
     }
 }
 
 impl StarkVerifier {
-    /// Verify a Miden VM BLAKE3-256 FRI STARK proof against `SKERV_TX_PROGRAM` and `public_inputs`.
+    /// Verify a Triton VM 9.1.0 160-bit zero-knowledge STARK proof against `SKERV_TX_PROGRAM`
+    /// and `public_inputs`.
     pub fn verify(
         public_inputs: &TxPublicInputs,
         proof: &StarkProof,
     ) -> Result<(), StarkError> {
-        if proof.version != 5 || proof.miden_proof.len() > MAX_STARK_PROOF_SIZE {
+        if proof.version != STARK_PROOF_VERSION || proof.triton_proof.len() > MAX_STARK_PROOF_SIZE {
             return Err(StarkError::InvalidProof);
         }
         if public_inputs.fee > EXACT_MAX_SUPPLY {
@@ -673,38 +645,14 @@ impl StarkVerifier {
             });
         }
 
-        let expected_outputs = public_inputs.expected_stack_outputs()?;
-        let exec_proof = ExecutionProof::read_from_bytes(&proof.miden_proof)
-            .map_err(|_| StarkError::InvalidProof)?;
+        let claim = public_inputs.to_claim()?;
+        let triton_proof = decode_triton_proof(&proof.triton_proof)?;
+        let stark = Stark::default();
+        debug_assert!(stark.security_level >= 160);
 
-        // Strictly require conservative symmetric BLAKE3-256 FRI hash function and zero precompiles!
-        if exec_proof.vm().proof.hash_fn() != HashFunction::Blake3_256
-            || exec_proof.has_precompiles()
-        {
-            return Err(StarkError::InvalidProof);
-        }
-
-        let program = skerv_tx_program();
-        let claim = ExecutionClaim::new(
-            program.hash(),
-            KernelDescriptor::default(),
-            StackInputs::default(),
-            expected_outputs,
-        );
-
-        let outcome = Verifier::new()
-            .with_min_conjectured_security_level_per_stark(96)
-            .verify(&claim, &exec_proof)
-            .map_err(|_| StarkError::InvalidProof)?;
-
-        if !outcome.is_complete() {
-            return Err(StarkError::InvalidProof);
-        }
-        if outcome.vm_security_parameters().conjectured_security_level() < 96 {
-            return Err(StarkError::InvalidProof);
-        }
-
-        Ok(())
+        stark
+            .verify(&claim, &triton_proof)
+            .map_err(|_| StarkError::InvalidProof)
     }
 }
 
@@ -713,6 +661,7 @@ mod tests {
     use super::*;
     use crate::mutator_set::{LocalAoclTree, MutatorSet, NullifierAcc};
     use crate::stealth::StealthWalletKeys;
+    use crate::zk_primitives::bytes40_to_canonical_zk;
     use skerv_core::{Transaction, FEE_FLOOR};
 
     #[test]
@@ -735,15 +684,12 @@ mod tests {
         let anchor_root = ms.aocl_root();
         let anchor_height = 20u64;
 
-        let mut store = MerkleStore::default();
-        local_tree
-            .add_leaf_path_to_store(leaf_idx, &mut store)
-            .expect("depth-40 merkle path");
+        let path0 = local_tree.auth_path(leaf_idx).expect("depth-31 auth path");
 
         let rr0 = NullifierAcc::build_real_removal_record(
             &cb_out.commitment,
             leaf_idx,
-            &alice.spend_secret_bytes(),
+            &alice.spend_secret_zk(),
         );
         let (rr1, dummy_rand) = NullifierAcc::build_dummy_removal_record().unwrap();
 
@@ -751,7 +697,10 @@ mod tests {
             .create_stealth_output(700_000, anchor_height + MIN_OUTPUT_UNLOCK_OFFSET)
             .unwrap();
         let (out1, note1, pk1) = alice_addr
-            .create_stealth_output(1_000_000 - 700_000 - FEE_FLOOR, anchor_height + MIN_OUTPUT_UNLOCK_OFFSET)
+            .create_stealth_output(
+                1_000_000 - 700_000 - FEE_FLOOR,
+                anchor_height + MIN_OUTPUT_UNLOCK_OFFSET,
+            )
             .unwrap();
         let outputs_payload_hash =
             Transaction::compute_outputs_payload_hash(&[out0.clone(), out1.clone()]);
@@ -771,7 +720,7 @@ mod tests {
             unlock_height: cb_note.unlock_height,
             randomness: cb_note.randomness,
             owner_pk: cb_owner_pk,
-            spend_secret: alice.spend_secret_bytes(),
+            spend_secret: alice.spend_secret_zk(),
             one_time_salt: cb_note.one_time_salt,
             aocl_leaf_index: leaf_idx,
         };
@@ -786,7 +735,7 @@ mod tests {
                     unlock_height: note0.unlock_height,
                     randomness: note0.randomness,
                     owner_pk: pk0,
-                    spend_secret: [0u8; 32],
+                    spend_secret: ZkDigest::ZERO,
                     one_time_salt: note0.one_time_salt,
                     aocl_leaf_index: 0,
                 },
@@ -796,7 +745,7 @@ mod tests {
                     unlock_height: note1.unlock_height,
                     randomness: note1.randomness,
                     owner_pk: pk1,
-                    spend_secret: [0u8; 32],
+                    spend_secret: ZkDigest::ZERO,
                     one_time_salt: note1.one_time_salt,
                     aocl_leaf_index: 0,
                 },
@@ -804,13 +753,16 @@ mod tests {
             fee: FEE_FLOOR,
         };
 
-        let proof = StarkProver::prove(&pub_inputs, &valid_witness, store.clone())
-            .expect("valid STARK proof");
+        let proof = StarkProver::prove(&pub_inputs, &valid_witness, [Some(path0.clone()), None])
+            .expect("valid Triton VM 160-bit STARK proof");
         StarkVerifier::verify(&pub_inputs, &proof).expect("valid STARK proof must verify");
         let proof_bytes = proof.to_bytes().unwrap();
         assert!(!proof_bytes.is_empty());
+        assert!(proof_bytes.len() <= MAX_STARK_PROOF_SIZE);
+        let decoded_proof = StarkProof::from_bytes(&proof_bytes).unwrap();
+        StarkVerifier::verify(&pub_inputs, &decoded_proof).expect("decoded proof must verify");
 
-        // ATTACK 1: Tamper with fee -> REJECTED!
+        // ATTACK 1: Tamper with fee -> REJECTED
         let mut bad_fee_pub = pub_inputs.clone();
         bad_fee_pub.fee = FEE_FLOOR + 1;
         assert_eq!(
@@ -818,17 +770,15 @@ mod tests {
             Err(StarkError::InvalidProof)
         );
 
-        // ATTACK 2: Tamper with anchor_root -> REJECTED!
+        // ATTACK 2: Tamper with anchor_root -> REJECTED
         let mut bad_anchor = pub_inputs.clone();
-        bad_anchor.anchor_root = crate::zk_primitives::word_to_hash(
-            crate::zk_primitives::bytes_to_canonical_word(&[99u8; 32]),
-        );
+        bad_anchor.anchor_root = bytes40_to_canonical_zk(&[99u8; 40]);
         assert_eq!(
             StarkVerifier::verify(&bad_anchor, &proof),
             Err(StarkError::InvalidProof)
         );
 
-        // ATTACK 3: Ciphertext malleability / fund-burn attack (flip 1 bit of ML-KEM ciphertext) -> REJECTED!
+        // ATTACK 3: Ciphertext malleability (flip 1 bit of ML-KEM ciphertext) -> REJECTED
         let mut mutated_out0 = out0.clone();
         mutated_out0.kem_ciphertext[0] ^= 0x01;
         let mut mutated_pub = pub_inputs.clone();
@@ -839,47 +789,46 @@ mod tests {
             Err(StarkError::InvalidProof)
         );
 
-        // ATTACK 4: Theft attempt (Bob tries to spend Alice's coin with Bob's spend_secret) -> REJECTED!
+        // ATTACK 4: Theft attempt (Bob tries to spend Alice's coin with Bob's spend_secret) -> REJECTED
         let mut theft_witness = valid_witness.clone();
-        theft_witness.inputs[0].spend_secret = bob.spend_secret_bytes();
-        assert!(StarkProver::prove(&pub_inputs, &theft_witness, store.clone()).is_err());
+        theft_witness.inputs[0].spend_secret = bob.spend_secret_zk();
+        assert!(StarkProver::prove(&pub_inputs, &theft_witness, [Some(path0.clone()), None]).is_err());
 
-        // ATTACK 5: Fake coin not in Merkle tree (empty MerkleStore) -> REJECTED!
-        assert!(StarkProver::prove(&pub_inputs, &valid_witness, MerkleStore::default()).is_err());
+        // ATTACK 5: Fake coin not in Merkle tree (corrupted auth path) -> REJECTED
+        let mut bad_path = path0.clone();
+        bad_path[0] = bytes40_to_canonical_zk(&[77u8; 40]);
+        assert!(StarkProver::prove(&pub_inputs, &valid_witness, [Some(bad_path), None]).is_err());
 
-        // ATTACK 6: Immature input coin (anchor_height < unlock_height) -> REJECTED!
+        // ATTACK 6: Immature input coin (anchor_height < unlock_height) -> REJECTED
         let mut immature_pub = pub_inputs.clone();
         immature_pub.anchor_height = 5;
         assert!(matches!(
-            StarkProver::prove(&immature_pub, &valid_witness, store.clone()),
+            StarkProver::prove(&immature_pub, &valid_witness, [Some(path0.clone()), None]),
             Err(StarkError::MaturityViolation { .. })
         ));
 
-        // Verify exact MAX_SUPPLY_LO/HI split matches EXACT_MAX_SUPPLY
-        assert_eq!((488_944u64 << 32) | 1_496_774_576u64, EXACT_MAX_SUPPLY);
-
-        // ATTACK 7: Output transfer maturity bypass (out.unlock_height < anchor_height + 26) -> REJECTED!
+        // ATTACK 7: Output transfer maturity bypass (out.unlock_height < anchor_height + 20) -> REJECTED
         let mut bad_out_unlock = valid_witness.clone();
         bad_out_unlock.outputs[0].unlock_height = anchor_height + MIN_OUTPUT_UNLOCK_OFFSET - 1;
         assert!(matches!(
-            StarkProver::prove(&pub_inputs, &bad_out_unlock, store.clone()),
+            StarkProver::prove(&pub_inputs, &bad_out_unlock, [Some(path0.clone()), None]),
             Err(StarkError::OutputMaturityViolation { .. })
         ));
 
-        // ATTACK 9: Trailing garbage bytes appended to serialized StarkProof -> REJECTED!
+        // ATTACK 8: Hidden inflation (+1 atomic unit) -> REJECTED
+        let mut inflated_witness = valid_witness.clone();
+        inflated_witness.outputs[0].amount += 1;
+        assert!(matches!(
+            StarkProver::prove(&pub_inputs, &inflated_witness, [Some(path0), None]),
+            Err(StarkError::ValueConservationFailed { .. })
+        ));
+
+        // ATTACK 9: Trailing garbage bytes appended to serialized StarkProof -> REJECTED
         let mut bloated_proof_bytes = proof_bytes.clone();
         bloated_proof_bytes.push(0xFF);
         assert_eq!(
             StarkProof::from_bytes(&bloated_proof_bytes),
             Err(StarkError::InvalidProof)
         );
-
-        // ATTACK 8: Hidden inflation (+1 atomic unit) -> REJECTED!
-        let mut inflated_witness = valid_witness.clone();
-        inflated_witness.outputs[0].amount += 1;
-        assert!(matches!(
-            StarkProver::prove(&pub_inputs, &inflated_witness, store),
-            Err(StarkError::ValueConservationFailed { .. })
-        ));
     }
 }

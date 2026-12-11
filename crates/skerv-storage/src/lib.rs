@@ -1,9 +1,9 @@
 //! `redb`-backed persistent blockchain storage:
-//! - `Pruned` mode: O(1)-RAM Depth-40 frontier + disk-indexed nullifier B-tree +
+//! - `Pruned` mode: O(1)-RAM Depth-31 frontier + disk-indexed nullifier B-tree +
 //!   headers + last 2,048 full blocks.
 //! - `Archival` mode (default): retains full unpruned blocks plus historical
 //!   ML-KEM-1024 ciphertexts and 1-byte view tags for wallet recovery.
-//! - `NULLIFIERS_TABLE`: disk-indexed B-tree (`nullifier[32] -> block_height`) with zero false
+//! - `NULLIFIERS_TABLE`: disk-indexed B-tree (`nullifier[40] -> block_height`) with zero false
 //!   positives.
 //! - `BLOCK_NULLIFIERS_TABLE`: tracks nullifiers spent at each canonical height for atomic
 //!   reorganization rollback.
@@ -11,8 +11,8 @@
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use skerv_core::{
-    Block, BlockHeader, FeeRingBuffer, Hash, NodeMode, StealthOutputData, PRUNED_RETAIN_BLOCKS,
-    U256,
+    Block, BlockHeader, FeeRingBuffer, Hash, NodeMode, StealthOutputData, ZkDigest,
+    PRUNED_RETAIN_BLOCKS, U256,
 };
 use skerv_crypto::MutatorSet;
 use std::collections::HashSet;
@@ -26,9 +26,9 @@ const STATE_SNAPSHOTS_TABLE: TableDefinition<&[u8], &[u8]> =
     TableDefinition::new("state_snapshots");
 const ARCHIVAL_OUTPUTS_TABLE: TableDefinition<u64, &[u8]> =
     TableDefinition::new("archival_outputs");
-/// Disk-indexed Nullifier B-tree (`32-byte nullifier -> height`). O(log N) lookup, 0% false positives.
+/// Disk-indexed Nullifier B-tree (`40-byte nullifier -> height`). O(log N) lookup, 0% false positives.
 const NULLIFIERS_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("nullifiers");
-/// Canonical height -> serialized `Vec<Hash>` of nullifiers spent in that block (for atomic reorg undo).
+/// Canonical height -> serialized `Vec<ZkDigest>` of nullifiers spent in that block (for atomic reorg undo).
 const BLOCK_NULLIFIERS_TABLE: TableDefinition<u64, &[u8]> =
     TableDefinition::new("block_nullifiers");
 /// Bounded side-chain block index (`block_hash -> height`) for anti-disk-spam eviction.
@@ -39,7 +39,7 @@ const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 pub const MAX_STORED_SIDE_BLOCKS: usize = 256;
 
 /// Persistent `redb` schema version stored in `META_TABLE["schema_version"]` for safe future compatibility.
-pub const DB_SCHEMA_VERSION: u32 = 1;
+pub const DB_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -160,8 +160,8 @@ impl ChainStore {
         }
     }
 
-    /// O(log N) disk-indexed nullifier lookup (zero RAM growth over centuries).
-    pub fn is_nullifier_spent(&self, nullifier: &Hash) -> Result<bool, StorageError> {
+    /// O(log N) disk-indexed nullifier lookup.
+    pub fn is_nullifier_spent(&self, nullifier: &ZkDigest) -> Result<bool, StorageError> {
         let read_txn = self
             .db
             .begin_read()
@@ -169,17 +169,18 @@ impl ChainStore {
         let tbl = read_txn
             .open_table(NULLIFIERS_TABLE)
             .map_err(|e| StorageError::Db(e.to_string()))?;
+        let nf_bytes = nullifier.to_bytes();
         Ok(tbl
-            .get(nullifier.as_bytes().as_slice())
+            .get(nf_bytes.as_slice())
             .map_err(|e| StorageError::Db(e.to_string()))?
             .is_some())
     }
 
     /// Check whether a nullifier was spent at or before `max_height` (used during reorg
-    /// validation against an ancestor height!).
+    /// validation against an ancestor height).
     pub fn is_nullifier_spent_at_or_before(
         &self,
-        nullifier: &Hash,
+        nullifier: &ZkDigest,
         max_height: u64,
     ) -> Result<bool, StorageError> {
         let read_txn = self
@@ -189,8 +190,9 @@ impl ChainStore {
         let tbl = read_txn
             .open_table(NULLIFIERS_TABLE)
             .map_err(|e| StorageError::Db(e.to_string()))?;
+        let nf_bytes = nullifier.to_bytes();
         match tbl
-            .get(nullifier.as_bytes().as_slice())
+            .get(nf_bytes.as_slice())
             .map_err(|e| StorageError::Db(e.to_string()))?
         {
             Some(g) => Ok(g.value() <= max_height),
@@ -220,7 +222,7 @@ impl ChainStore {
         })?;
         let tip_bytes = height.to_le_bytes();
 
-        let block_nfs: Vec<Hash> = block
+        let block_nfs: Vec<ZkDigest> = block
             .transactions
             .iter()
             .flat_map(|tx| tx.inputs.iter().map(|i| i.removal_record.nullifier_commitment))
@@ -264,8 +266,9 @@ impl ChainStore {
                 .open_table(NULLIFIERS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             for nf in &block_nfs {
+                let nf_bytes = nf.to_bytes();
                 nf_tbl
-                    .insert(nf.as_bytes().as_slice(), height)
+                    .insert(nf_bytes.as_slice(), height)
                     .map_err(|e| StorageError::Db(e.to_string()))?;
             }
 
@@ -514,9 +517,10 @@ impl ChainStore {
                     .map_err(|e| StorageError::Db(e.to_string()))?
                     .map(|g| g.value().to_vec());
                 if let Some(bytes) = maybe_bytes {
-                    let orphan_nfs: Vec<Hash> = decode(&bytes)?;
+                    let orphan_nfs: Vec<ZkDigest> = decode(&bytes)?;
                     for nf in orphan_nfs {
-                        let _ = nf_tbl.remove(nf.as_bytes().as_slice());
+                        let nf_bytes = nf.to_bytes();
+                        let _ = nf_tbl.remove(nf_bytes.as_slice());
                     }
                 }
             }
@@ -548,7 +552,7 @@ impl ChainStore {
                 // Remove promoted canonical blocks from SIDE_BLOCKS_TABLE so they can NEVER be evicted!
                 let _ = side_tbl.remove(hash.as_bytes().as_slice());
 
-                let block_nfs: Vec<Hash> = block
+                let block_nfs: Vec<ZkDigest> = block
                     .transactions
                     .iter()
                     .flat_map(|tx| tx.inputs.iter().map(|i| i.removal_record.nullifier_commitment))
@@ -568,8 +572,9 @@ impl ChainStore {
                     .map_err(|e| StorageError::Db(e.to_string()))?;
 
                 for nf in &block_nfs {
+                    let nf_bytes = nf.to_bytes();
                     nf_tbl
-                        .insert(nf.as_bytes().as_slice(), h)
+                        .insert(nf_bytes.as_slice(), h)
                         .map_err(|e| StorageError::Db(e.to_string()))?;
                 }
                 if !block_nfs.is_empty() {
@@ -833,7 +838,10 @@ impl ChainStore {
     }
 
     /// Check a batch of candidate nullifiers locally against the disk-indexed B-tree.
-    pub fn filter_spent_nullifiers(&self, candidates: &[Hash]) -> Result<Vec<Hash>, StorageError> {
+    pub fn filter_spent_nullifiers(
+        &self,
+        candidates: &[ZkDigest],
+    ) -> Result<Vec<ZkDigest>, StorageError> {
         let read_txn = self
             .db
             .begin_read()
@@ -843,8 +851,9 @@ impl ChainStore {
             .map_err(|e| StorageError::Db(e.to_string()))?;
         let mut spent = Vec::new();
         for nf in candidates {
+            let nf_bytes = nf.to_bytes();
             if tbl
-                .get(nf.as_bytes().as_slice())
+                .get(nf_bytes.as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?
                 .is_some()
             {
@@ -869,8 +878,8 @@ fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, StorageError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use skerv_core::{genesis_block, Network, RemovalRecordData, Transaction, TxInputData};
-    use skerv_crypto::{bytes_to_canonical_word, word_to_hash, StealthWalletKeys};
+    use skerv_core::{genesis_block, Network, RemovalRecordData, Transaction, TxInputData, ZkDigest};
+    use skerv_crypto::{bytes40_to_canonical_zk, StealthWalletKeys};
 
     #[test]
     fn test_archival_seed_recovery_after_stark_pruning() {
@@ -889,17 +898,17 @@ mod tests {
         blk.header.height = 1;
         blk.transactions.push(Transaction {
             version: 1,
-            anchor_root: Hash::ZERO,
+            anchor_root: ZkDigest::ZERO,
             anchor_height: 0,
             inputs: [
                 TxInputData {
                     removal_record: RemovalRecordData {
-                        nullifier_commitment: word_to_hash(bytes_to_canonical_word(&[1u8; 32])),
+                        nullifier_commitment: bytes40_to_canonical_zk(&[1u8; 40]),
                     },
                 },
                 TxInputData {
                     removal_record: RemovalRecordData {
-                        nullifier_commitment: word_to_hash(bytes_to_canonical_word(&[2u8; 32])),
+                        nullifier_commitment: bytes40_to_canonical_zk(&[2u8; 40]),
                     },
                 },
             ],
@@ -949,8 +958,8 @@ mod tests {
         let (out0, _, _) = addr.create_stealth_output(100, 10).unwrap();
         let (out1, _, _) = addr.create_stealth_output(0, 10).unwrap();
 
-        let nf_a = word_to_hash(bytes_to_canonical_word(&[0x11; 32]));
-        let nf_b = word_to_hash(bytes_to_canonical_word(&[0x22; 32]));
+        let nf_a = bytes40_to_canonical_zk(&[0x11; 40]);
+        let nf_b = bytes40_to_canonical_zk(&[0x22; 40]);
 
         // Branch A spends nf_a at height 1
         let mut b1a = g.clone();
@@ -969,7 +978,7 @@ mod tests {
                 },
                 TxInputData {
                     removal_record: RemovalRecordData {
-                        nullifier_commitment: word_to_hash(bytes_to_canonical_word(&[0x12; 32])),
+                        nullifier_commitment: bytes40_to_canonical_zk(&[0x12; 40]),
                     },
                 },
             ],
@@ -978,7 +987,7 @@ mod tests {
             stark_proof: vec![],
         });
         let mut ms1a = ms0.clone();
-        ms1a.add_commitment(Hash::blake3(b"branch-a"));
+        ms1a.add_commitment(bytes40_to_canonical_zk(&[0xA1; 40]));
         store.put_block(&b1a, &[], &ms1a, &ring0).unwrap();
         assert!(store.is_nullifier_spent(&nf_a).unwrap());
         assert!(!store.is_nullifier_spent(&nf_b).unwrap());
@@ -1000,7 +1009,7 @@ mod tests {
                 },
                 TxInputData {
                     removal_record: RemovalRecordData {
-                        nullifier_commitment: word_to_hash(bytes_to_canonical_word(&[0x23; 32])),
+                        nullifier_commitment: bytes40_to_canonical_zk(&[0x23; 40]),
                     },
                 },
             ],
@@ -1009,7 +1018,7 @@ mod tests {
             stark_proof: vec![],
         });
         let mut ms1b = ms0.clone();
-        ms1b.add_commitment(Hash::blake3(b"branch-b-1"));
+        ms1b.add_commitment(bytes40_to_canonical_zk(&[0xB1; 40]));
 
         let mut b2b = b1b.clone();
         b2b.header.height = 2;
@@ -1017,7 +1026,7 @@ mod tests {
         b2b.header.nonce = 333;
         b2b.transactions.clear();
         let mut ms2b = ms1b.clone();
-        ms2b.add_commitment(Hash::blake3(b"branch-b-2"));
+        ms2b.add_commitment(bytes40_to_canonical_zk(&[0xB2; 40]));
 
         store
             .commit_reorg(
