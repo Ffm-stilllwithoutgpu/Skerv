@@ -99,9 +99,7 @@ build-windows:
         "-C",
         "force-frame-pointers=no",
         "-C",
-        "link-arg=/DEBUG:NONE",
-        "-C",
-        "link-arg=/PDBALTPATH:%_PDB%"
+        "link-arg=/DEBUG:NONE"
       )
       $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
       cargo build --release --locked --target x86_64-pc-windows-msvc --bins

@@ -81,8 +81,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $origCargoBin = Join-Path (if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }) "bin"
-          $env:RUSTUP_HOME = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE ".rustup" }
+          $baseCargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $origCargoBin = Join-Path $baseCargo "bin"
+          if (-not $env:RUSTUP_HOME) {
+            $env:RUSTUP_HOME = Join-Path $env:USERPROFILE ".rustup"
+          }
           $env:PATH = "$origCargoBin;$env:PATH"
           # Use a neutral short CARGO_HOME outside $env:USERPROFILE so native C/C++
           # builds (aws-lc-sys, randomx-rs) never embed runner username or 8.3 short paths.
@@ -99,9 +102,7 @@ jobs:
             "-C",
             "force-frame-pointers=no",
             "-C",
-            "link-arg=/DEBUG:NONE",
-            "-C",
-            "link-arg=/PDBALTPATH:%_PDB%"
+            "link-arg=/DEBUG:NONE"
           )
           $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
           cargo build --release --locked --target x86_64-pc-windows-msvc --bins
