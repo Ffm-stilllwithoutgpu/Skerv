@@ -87,18 +87,25 @@ build-windows:
       rustc --version
       cargo --version
       $workspaceDir = (Get-Location).Path
+      $cargoDir = "C:\cargo"
+      New-Item -ItemType Directory -Force -Path $cargoDir | Out-Null
+      $env:CARGO_HOME = $cargoDir
       $sep = [char]0x1f
       $flags = @(
         "--remap-path-prefix=$env:USERPROFILE=/build",
         "--remap-path-prefix=$env:TEMP=/tmp",
-        "--remap-path-prefix=$env:CARGO_HOME=/cargo",
+        "--remap-path-prefix=$cargoDir=/cargo",
         "--remap-path-prefix=$workspaceDir=/skerv",
         "-C",
-        "force-frame-pointers=no"
+        "force-frame-pointers=no",
+        "-C",
+        "link-arg=/DEBUG:NONE",
+        "-C",
+        "link-arg=/PDBALTPATH:%_PDB%"
       )
       $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
       cargo build --release --locked --target x86_64-pc-windows-msvc --bins
-      $needles = @($env:USERPROFILE, $workspaceDir, "\$env:USERNAME\")
+      $needles = @($env:USERPROFILE, $workspaceDir, "\$env:USERNAME\", "RUNNER~1")
       foreach ($bin in @(
         "target\x86_64-pc-windows-msvc\release\skrvd.exe",
         "target\x86_64-pc-windows-msvc\release\skrv-miner.exe",

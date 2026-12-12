@@ -1319,8 +1319,9 @@ async fn check_nullifiers_privacy_padded(
     Ok(spent_set)
 }
 
-/// Smallest-fit 1-in or 2-in coin selection: avoids unnecessarily locking the wallet's largest note
-/// for 20 blocks (~40 min) on small payments.
+/// Smallest-fit 1-in or 2-in coin selection: compares the smallest valid single note against
+/// the smallest-sum valid 2-note pair and picks whichever locks the least total value (breaking
+/// ties in favor of 1 input), avoiding unnecessarily locking a large note for 20 blocks (~40 min).
 fn select_notes_for_send<'a>(
     mature_notes: &[&'a OwnedNote],
     required: u64,
@@ -1328,30 +1329,42 @@ fn select_notes_for_send<'a>(
     let mut asc: Vec<&'a OwnedNote> = mature_notes.to_vec();
     asc.sort_by_key(|n| n.note.amount);
 
-    // 1. Prefer the smallest single note >= required.
-    if let Some(&single) = asc.iter().find(|n| n.note.amount >= required) {
-        return Some(vec![single]);
-    }
-    // 2. Otherwise find the smallest-sum pair (a, b) with a + b >= required via two-pointer scan.
-    if asc.len() < 2 {
-        return None;
-    }
-    let mut l = 0usize;
-    let mut r = asc.len() - 1;
-    let mut best: Option<(u64, u64, usize, usize)> = None;
-    while l < r {
-        let sum = asc[l].note.amount.saturating_add(asc[r].note.amount);
-        if sum >= required {
-            let key = (sum, asc[r].note.amount, l, r);
-            if best.map(|b| (key.0, key.1) < (b.0, b.1)).unwrap_or(true) {
-                best = Some(key);
+    // 1. Best single note >= required.
+    let best_single: Option<&'a OwnedNote> =
+        asc.iter().copied().find(|n| n.note.amount >= required);
+
+    // 2. Best 2-note pair (a, b) with a + b >= required via two-pointer scan.
+    let mut best_pair: Option<(u64, u64, usize, usize)> = None;
+    if asc.len() >= 2 {
+        let mut l = 0usize;
+        let mut r = asc.len() - 1;
+        while l < r {
+            let sum = asc[l].note.amount.saturating_add(asc[r].note.amount);
+            if sum >= required {
+                let key = (sum, asc[r].note.amount, l, r);
+                if best_pair.map(|b| (key.0, key.1) < (b.0, b.1)).unwrap_or(true) {
+                    best_pair = Some(key);
+                }
+                r -= 1;
+            } else {
+                l += 1;
             }
-            r -= 1;
-        } else {
-            l += 1;
         }
     }
-    best.map(|(_, _, i, j)| vec![asc[i], asc[j]])
+
+    match (best_single, best_pair) {
+        (Some(s), Some((pair_sum, _, i, j))) => {
+            // Prefer strictly smaller locked total; break ties in favor of a single input.
+            if pair_sum < s.note.amount {
+                Some(vec![asc[i], asc[j]])
+            } else {
+                Some(vec![s])
+            }
+        }
+        (Some(s), None) => Some(vec![s]),
+        (None, Some((_, _, i, j))) => Some(vec![asc[i], asc[j]]),
+        (None, None) => None,
+    }
 }
 
 /// Synchronize owned notes via O(1)-RAM incremental Merkle witness cache + streaming fallback.
