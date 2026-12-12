@@ -1,6 +1,6 @@
 # Skerv
 
-Skerv (`SKRV`) is a Proof-of-Work privacy coin written in Rust.
+Open-source Rust implementation of the Skerv (`SKRV`) Proof-of-Work privacy protocol.
 
 - Consensus: RandomX PoW, integer ASERT difficulty (120s target, 1h half-life), 20,999,999.8635 SKRV supply cap (10 SKRV initial subsidy, halving every 1,050,000 blocks, 0 SKRV genesis).
 - Privacy & cryptography: FIPS 203 ML-KEM-1024 stealth addresses (Base58), AES-256-GCM-SIV + XChaCha20-Poly1305 note encryption, and fixed 2-in/2-out transactions verified with `triton-vm 9.1.0` (160-bit conjectured security, formal zero-knowledge STARKs over Tip5).

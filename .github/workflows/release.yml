@@ -16,13 +16,8 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout source (SHA-256 compatible)
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
-          git fetch --depth 1 origin "${GITHUB_SHA}"
-          git checkout "${GITHUB_SHA}"
+      - name: Checkout source
+        uses: actions/checkout@v4
 
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake g++
@@ -54,14 +49,8 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - name: Checkout source (SHA-256 compatible)
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
-          git fetch --depth 1 origin "${GITHUB_SHA}"
-          git checkout "${GITHUB_SHA}"
+      - name: Checkout source
+        uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
