@@ -3,8 +3,8 @@
 Open-source Rust implementation of the Skerv (`SKRV`) Proof-of-Work privacy protocol.
 
 - Consensus: RandomX PoW, integer ASERT difficulty (120s target, 1h half-life), 20,999,999.8635 SKRV supply cap (10 SKRV initial subsidy, halving every 1,050,000 blocks, 0 SKRV genesis).
-- Privacy & cryptography: FIPS 203 ML-KEM-1024 stealth addresses (Base58), AES-256-GCM-SIV + XChaCha20-Poly1305 note encryption, and fixed 2-in/2-out transactions verified with `triton-vm 9.1.0` (160-bit conjectured security, formal zero-knowledge STARKs over Tip5).
-- Networking: `libp2p` (QUIC + TCP/Noise/Yamux), optional Tor/SOCKS5 isolation (`--tor --proxy`), and encrypted Dandelion++ relay.
+- Privacy & cryptography: FIPS 203 ML-KEM-1024 stealth addresses (Base58, `skrv1...` mainnet / `skrvt1...` testnet), AES-256-GCM-SIV + XChaCha20-Poly1305 note encryption, and fixed 2-in/2-out transactions verified with `triton-vm 9.1.0` (160-bit conjectured security, formal zero-knowledge STARKs over Tip5).
+- Networking: `libp2p` (QUIC + TCP/Noise/Yamux), optional Tor/SOCKS5 isolation (`--tor --proxy`), and encrypted Dandelion++ relay with an isolated stempool.
 
 Protocol parameters and trade-offs are documented in [SPEC.md](SPEC.md). Security model details are in [SECURITY.md](SECURITY.md).
 
@@ -32,7 +32,7 @@ cargo test --workspace --release --locked
 
 ## Quick start
 
-`skrvd` defaults to mainnet (`19471` P2P, `127.0.0.1:19472` RPC) and stores data in `~/.skerv` (`%APPDATA%\skerv` on Windows). Pass `--network testnet` for testnet (`29471` / `29472`).
+`skrvd`, `skrv-cli`, and `skrv-miner` default to mainnet (`19471` P2P, `127.0.0.1:19472` RPC) and store data in `~/.skerv` (`%APPDATA%\skerv` on Windows). Pass `--network testnet` to all three binaries for testnet (`29471` / `29472`, `~/.skerv/testnet`, `skrvt1...` addresses).
 
 ```bash
 # create a wallet offline (prompts for password without echo)

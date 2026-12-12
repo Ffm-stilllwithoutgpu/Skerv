@@ -16,10 +16,13 @@ pub const EMBARGO_MIN_SECS: u64 = 10;
 pub const EMBARGO_MAX_SECS: u64 = 30;
 /// Maximum number of concurrent transactions held in the embargo pool (anti-OOM cap).
 pub const MAX_EMBARGO_POOL: usize = 2_048;
+/// Maximum total wire bytes held in the embargo pool (32 MiB cap).
+pub const MAX_EMBARGO_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct StemEntry {
     pub tx: Transaction,
+    pub approx_bytes: usize,
     pub embargo_deadline: Instant,
 }
 
@@ -27,6 +30,8 @@ pub struct StemEntry {
 pub enum DandelionAction {
     /// Forward transaction privately to a single stem relay peer.
     RelayStem { peer: PeerId, tx: Transaction },
+    /// Hold locally originated transaction in the embargo pool while waiting for a PQ outbound peer.
+    HoldEmbargo,
     /// Broadcast transaction to the full P2P gossip network.
     BroadcastFluff { tx: Transaction },
 }
@@ -37,6 +42,7 @@ pub struct DandelionRouter {
     epoch_start: Instant,
     epoch_duration: Duration,
     embargo_pool: HashMap<Hash, StemEntry>,
+    embargo_bytes: usize,
 }
 
 impl Default for DandelionRouter {
@@ -52,6 +58,47 @@ impl DandelionRouter {
             epoch_start: Instant::now(),
             epoch_duration: Duration::from_secs(600), // Rotate stem relay every 10 minutes
             embargo_pool: HashMap::new(),
+            embargo_bytes: 0,
+        }
+    }
+
+    fn insert_embargo(&mut self, txid: Hash, tx: Transaction, embargo_secs: u64, is_local: bool) {
+        if self.embargo_pool.contains_key(&txid) {
+            return;
+        }
+        let approx_bytes = tx.stark_proof.len().saturating_add(4_096);
+        while (self.embargo_pool.len() >= MAX_EMBARGO_POOL
+            || self.embargo_bytes.saturating_add(approx_bytes) > MAX_EMBARGO_BYTES)
+            && !self.embargo_pool.is_empty()
+        {
+            if !is_local {
+                return;
+            }
+            if let Some(oldest) = self
+                .embargo_pool
+                .iter()
+                .min_by_key(|(_, e)| e.embargo_deadline)
+                .map(|(k, _)| *k)
+            {
+                if let Some(rem) = self.embargo_pool.remove(&oldest) {
+                    self.embargo_bytes = self.embargo_bytes.saturating_sub(rem.approx_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.embargo_pool.len() < MAX_EMBARGO_POOL
+            && self.embargo_bytes.saturating_add(approx_bytes) <= MAX_EMBARGO_BYTES
+        {
+            self.embargo_bytes = self.embargo_bytes.saturating_add(approx_bytes);
+            self.embargo_pool.insert(
+                txid,
+                StemEntry {
+                    tx,
+                    approx_bytes,
+                    embargo_deadline: Instant::now() + Duration::from_secs(embargo_secs),
+                },
+            );
         }
     }
 
@@ -104,6 +151,15 @@ impl DandelionRouter {
                 .find(|p| Some(*p) != exclude),
         };
         let Some(relay_peer) = relay_peer else {
+            if is_local {
+                // Avoid immediate privacy downgrade before PQ outbound peers finish handshake:
+                // hold in embargo pool until embargo fires.
+                let mut rng = rand::rng();
+                let embargo_secs = rng.random_range(EMBARGO_MIN_SECS..=EMBARGO_MAX_SECS);
+                let txid = tx.txid();
+                self.insert_embargo(txid, tx, embargo_secs, true);
+                return DandelionAction::HoldEmbargo;
+            }
             return DandelionAction::BroadcastFluff { tx };
         };
 
@@ -113,27 +169,7 @@ impl DandelionRouter {
         if keep_stem {
             let embargo_secs = rng.random_range(EMBARGO_MIN_SECS..=EMBARGO_MAX_SECS);
             let txid = tx.txid();
-            // Always prioritize local originated txs so remote stem floods can never starve local embargoes
-            if self.embargo_pool.len() >= MAX_EMBARGO_POOL && is_local {
-                if let Some(oldest) = self
-                    .embargo_pool
-                    .iter()
-                    .min_by_key(|(_, e)| e.embargo_deadline)
-                    .map(|(k, _)| *k)
-                {
-                    self.embargo_pool.remove(&oldest);
-                }
-            }
-            if self.embargo_pool.len() < MAX_EMBARGO_POOL && !self.embargo_pool.contains_key(&txid)
-            {
-                self.embargo_pool.insert(
-                    txid,
-                    StemEntry {
-                        tx: tx.clone(),
-                        embargo_deadline: Instant::now() + Duration::from_secs(embargo_secs),
-                    },
-                );
-            }
+            self.insert_embargo(txid, tx.clone(), embargo_secs, is_local);
             DandelionAction::RelayStem {
                 peer: relay_peer,
                 tx,
@@ -143,9 +179,18 @@ impl DandelionRouter {
         }
     }
 
-    /// Cancel embargo timer when a transaction is observed on the public Fluff gossip channel.
+    /// Cancel embargo timer when a validated transaction is observed on Fluff or mined into a block.
     pub fn mark_fluffed(&mut self, txid: &Hash) {
-        self.embargo_pool.remove(txid);
+        if let Some(entry) = self.embargo_pool.remove(txid) {
+            self.embargo_bytes = self.embargo_bytes.saturating_sub(entry.approx_bytes);
+        }
+    }
+
+    /// Remove multiple confirmed or invalidated transaction IDs from the embargo pool.
+    pub fn prune_txids(&mut self, txids: &[Hash]) {
+        for txid in txids {
+            self.mark_fluffed(txid);
+        }
     }
 
     /// Collect any stem transactions whose embargo timers have expired and promote them to Fluff.
@@ -161,6 +206,7 @@ impl DandelionRouter {
         let mut fluffed = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
             if let Some(entry) = self.embargo_pool.remove(&id) {
+                self.embargo_bytes = self.embargo_bytes.saturating_sub(entry.approx_bytes);
                 fluffed.push(entry.tx);
             }
         }
@@ -213,6 +259,7 @@ mod tests {
             match router.route_tx(dummy_tx(i.wrapping_add(2)), false, &peers) {
                 DandelionAction::RelayStem { .. } => stem_count += 1,
                 DandelionAction::BroadcastFluff { .. } => fluff_count += 1,
+                DandelionAction::HoldEmbargo => {}
             }
         }
         assert!(stem_count > 140, "expected majority stem, got {stem_count}");

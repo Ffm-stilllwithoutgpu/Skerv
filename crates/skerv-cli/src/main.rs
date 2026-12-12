@@ -7,18 +7,18 @@ use aes_gcm_siv::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use bip39::{Language, Mnemonic};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_512};
 use skerv_core::{
-    default_data_dir, Transaction, TxInputData, ZkDigest, ATOMIC_UNITS_PER_SKRV,
-    MIN_OUTPUT_UNLOCK_OFFSET,
+    default_data_dir_for_network, Network, Transaction, TxInputData, ZkDigest,
+    ATOMIC_UNITS_PER_SKRV, MIN_OUTPUT_UNLOCK_OFFSET, RPC_VERSION,
 };
 use skerv_crypto::{
-    bytes40_to_canonical_zk, AoclAuthPath, AoclFrontier, LocalAoclTree, NotePlaintext, NoteWitness,
-    NullifierAcc, StarkProver, StealthAddress, StealthViewKeys, StealthWalletKeys, TxPublicInputs,
-    TxWitness,
+    AoclAuthPath, AoclFrontier, NotePlaintext, NoteWitness, NullifierAcc, StarkProver,
+    StealthAddress, StealthViewKeys, StealthWalletKeys, TxPublicInputs, TxWitness,
+    AOCL_TREE_DEPTH,
 };
 use skerv_storage::ArchivedStealthRecord;
 use std::collections::{BTreeMap, HashSet};
@@ -32,13 +32,34 @@ const ARGON2_M_COST_KIB: u32 = 131_072;
 const ARGON2_T_COST: u32 = 4;
 const ARGON2_P_COST: u32 = 1;
 const WALLET_FILE_VERSION: u16 = 3;
-const WALLET_CACHE_VERSION: u16 = 3;
+const WALLET_CACHE_VERSION: u16 = 4;
 const WALLET_CONTACTS_VERSION: u16 = 1;
 const ARCHIVAL_SCAN_PAGE_SIZE: u64 = 200;
+/// Depth after which a confirmed-spent nullifier is cached locally and no longer re-queried.
+const SPENT_FINALITY_CACHE_DEPTH: u64 = 64;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliNetwork {
+    Mainnet,
+    Testnet,
+}
+
+impl From<CliNetwork> for Network {
+    fn from(n: CliNetwork) -> Self {
+        match n {
+            CliNetwork::Mainnet => Network::Mainnet,
+            CliNetwork::Testnet => Network::Testnet,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "skrv-cli", version, about = "Skerv (SKRV) wallet CLI")]
 struct Cli {
+    /// Network to operate on (mainnet uses skrv1... / port 19472; testnet uses skrvt1... / port 29472).
+    #[arg(long, value_enum, default_value = "mainnet")]
+    network: CliNetwork,
+
     /// Path to encrypted wallet file.
     #[arg(long, default_value = "wallet.dat")]
     wallet: PathBuf,
@@ -47,9 +68,9 @@ struct Cli {
     #[arg(long, env = "SKERV_WALLET_PASSWORD", hide_env_values = true)]
     password: Option<String>,
 
-    /// Local skrvd RPC URL (ignored when --rpc-unix is set).
-    #[arg(long, default_value = "http://127.0.0.1:19472")]
-    rpc: String,
+    /// Local skrvd RPC URL (default: http://127.0.0.1:19472 mainnet, :29472 testnet; ignored with --rpc-unix).
+    #[arg(long)]
+    rpc: Option<String>,
 
     /// Unix socket path for local RPC.
     #[arg(long)]
@@ -177,7 +198,8 @@ struct EncryptedWalletFile {
     address: String,
 }
 
-/// Cached owned note metadata (never stores spend_secret).
+/// Cached owned note metadata with incrementally updated Depth-31 Merkle path
+/// (O(1) storage per owned note, never stores spend_secret or all chain leaves).
 #[derive(Clone, Serialize, Deserialize)]
 struct CachedOwnedNote {
     block_height: u64,
@@ -185,6 +207,7 @@ struct CachedOwnedNote {
     note: NotePlaintext,
     owner_pk: ZkDigest,
     aocl_leaf_index: u64,
+    auth_path: AoclAuthPath,
 }
 
 /// Plaintext payload for the encrypted incremental scan cache (<wallet>.cache).
@@ -195,8 +218,9 @@ struct WalletCachePlaintext {
     synced_height: u64,
     synced_aocl_root: ZkDigest,
     aocl_frontier: AoclFrontier,
-    aocl_leaves: Vec<ZkDigest>,
     owned_notes: Vec<CachedOwnedNote>,
+    /// Nullifiers confirmed spent -> chain height when first observed spent (avoids repeated queries).
+    confirmed_spent: BTreeMap<ZkDigest, u64>,
 }
 
 /// Encrypted on-disk incremental scan cache.
@@ -225,6 +249,12 @@ struct EncryptedWalletContactsFile {
 
 #[derive(Deserialize)]
 struct NodeStatus {
+    #[serde(default)]
+    rpc_version: u32,
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    mode: String,
     height: u64,
     uniform_fee: u64,
     aocl_root: String,
@@ -241,6 +271,8 @@ struct OwnedNote {
     aocl_leaf_index: u64,
     #[zeroize(skip)]
     commitment: ZkDigest,
+    #[zeroize(skip)]
+    auth_path: AoclAuthPath,
 }
 
 /// Exact integer SKRV formatting (8 decimal places).
@@ -531,6 +563,9 @@ fn decrypt_wallet_file(
         );
     }
     let salt = hex::decode(&wf.salt_hex)?;
+    if salt.len() != 32 {
+        anyhow::bail!("invalid wallet salt length");
+    }
     let nonce_bytes = hex::decode(&wf.nonce_hex)?;
     let ciphertext = hex::decode(&wf.ciphertext_hex)?;
     if nonce_bytes.len() != 24 {
@@ -603,14 +638,53 @@ fn load_wallet_keys(
     Ok((wf, keys, master))
 }
 
-fn build_rpc_client(cli: &Cli) -> anyhow::Result<(reqwest::Client, String)> {
+fn is_loopback_rpc_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host_port = rest.split('/').next().unwrap_or("");
+    host_port.starts_with("127.0.0.1:")
+        || host_port == "127.0.0.1"
+        || host_port.starts_with("localhost:")
+        || host_port == "localhost"
+        || host_port.starts_with("[::1]:")
+        || host_port == "[::1]"
+}
+
+fn validate_node_status(status: &NodeStatus, network: Network, require_archival: bool) -> anyhow::Result<()> {
+    if status.rpc_version != 0 && status.rpc_version != RPC_VERSION {
+        anyhow::bail!(
+            "incompatible node RPC version {} (expected {})",
+            status.rpc_version,
+            RPC_VERSION
+        );
+    }
+    let expected_net = format!("{network:?}");
+    if !status.network.is_empty() && !status.network.eq_ignore_ascii_case(&expected_net) {
+        anyhow::bail!(
+            "network mismatch: node is running on {} but skrv-cli is configured for {expected_net} (pass --network {})",
+            status.network,
+            if network.is_testnet() { "mainnet" } else { "testnet" }
+        );
+    }
+    if require_archival && !status.mode.is_empty() && !status.mode.eq_ignore_ascii_case("Archival") {
+        anyhow::bail!(
+            "node is running in {} mode; wallet scanning requires an archival skrvd node (--mode archival)",
+            status.mode
+        );
+    }
+    Ok(())
+}
+
+fn build_rpc_client(cli: &Cli, network: Network) -> anyhow::Result<(reqwest::Client, String)> {
     let token = if let Some(ref t) = cli.rpc_token {
         t.trim().to_string()
     } else {
         let cookie_path = cli
             .rpc_cookie
             .clone()
-            .unwrap_or_else(|| default_data_dir().join(".rpc_cookie"));
+            .unwrap_or_else(|| default_data_dir_for_network(network).join(".rpc_cookie"));
         std::fs::read_to_string(&cookie_path)
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -645,7 +719,19 @@ fn build_rpc_client(cli: &Cli) -> anyhow::Result<(reqwest::Client, String)> {
             anyhow::bail!("--rpc-unix is only supported on Unix systems");
         }
     } else {
-        cli.rpc.trim_end_matches('/').to_string()
+        let default_url = format!("http://127.0.0.1:{}", network.default_rpc_port());
+        let url = cli
+            .rpc
+            .as_deref()
+            .unwrap_or(&default_url)
+            .trim_end_matches('/')
+            .to_string();
+        if !is_loopback_rpc_url(&url) {
+            eprintln!(
+                "Warning: RPC endpoint '{url}' is non-loopback; querying a remote node can leak wallet nullifier metadata."
+            );
+        }
+        url
     };
 
     Ok((builder.build()?, base_url))
@@ -693,13 +779,14 @@ fn write_file_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
+    let mut suffix = [0u8; 4];
+    getrandom::fill(&mut suffix).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".tmp.{}", hex::encode(suffix)));
     let tmp_path = PathBuf::from(tmp_os);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let _ = std::fs::remove_file(&tmp_path);
         let mut f = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -709,6 +796,11 @@ fn write_file_atomic_secure(path: &Path, data: &[u8]) -> anyhow::Result<()> {
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp_path, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
     }
     #[cfg(not(unix))]
     {
@@ -748,8 +840,9 @@ fn validate_contact_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty() || name.len() > 64 {
         anyhow::bail!("contact alias must be 1 to 64 characters");
     }
-    if name.to_ascii_lowercase().starts_with("skrv1") {
-        anyhow::bail!("contact alias must not start with 'skrv1'");
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("skrv1") || lower.starts_with("skrvt1") {
+        anyhow::bail!("contact alias must not start with 'skrv1' or 'skrvt1'");
     }
     if !name
         .chars()
@@ -885,9 +978,13 @@ fn decrypt_wallet_contacts(
         .map_err(|_| anyhow::anyhow!("wallet contacts inner decryption failed"))?,
     );
 
-    let (contacts, _): (WalletContactsPlaintext, usize) =
+    let pt_len = pt.len();
+    let (contacts, consumed): (WalletContactsPlaintext, usize) =
         bincode::serde::decode_from_slice(pt.as_slice(), bincode::config::standard())
             .map_err(|e| anyhow::anyhow!("wallet contacts decode failed: {e}"))?;
+    if consumed != pt_len {
+        anyhow::bail!("wallet contacts file contains trailing bytes");
+    }
     if contacts.version != WALLET_CONTACTS_VERSION || contacts.wallet_address != expected_address {
         anyhow::bail!("wallet contacts metadata mismatch");
     }
@@ -931,23 +1028,25 @@ fn save_wallet_contacts(
 
 fn resolve_recipient(
     to: &str,
+    network: Network,
     wallet_path: &Path,
     wallet_master: &[u8; 64],
     keys: &StealthWalletKeys,
     wallet_address: &str,
 ) -> anyhow::Result<(StealthAddress, String)> {
     let trimmed = to.trim();
-    if trimmed.starts_with("skrv1") {
-        let addr = StealthAddress::decode(trimmed)?;
+    let expected_prefix = if network.is_testnet() { "skrvt1" } else { "skrv1" };
+    if trimmed.starts_with("skrv1") || trimmed.starts_with("skrvt1") {
+        let addr = StealthAddress::decode_for_network(trimmed, network.is_testnet())?;
         return Ok((addr, short_addr(trimmed)));
     }
     let contacts = load_wallet_contacts(wallet_path, wallet_master, keys, wallet_address)?;
     let stored = contacts.entries.get(trimmed).ok_or_else(|| {
         anyhow::anyhow!(
-            "unknown contact '{trimmed}' (pass a full skrv1... address or add it with `skrv-cli contacts add`)"
+            "unknown contact '{trimmed}' (pass a full {expected_prefix}... address or add it with `skrv-cli contacts add`)"
         )
     })?;
-    let addr = StealthAddress::decode(stored)?;
+    let addr = StealthAddress::decode_for_network(stored, network.is_testnet())?;
     Ok((addr, format!("{trimmed} ({})", short_addr(stored))))
 }
 
@@ -1086,8 +1185,9 @@ fn decrypt_wallet_cache(
     if cache.version != WALLET_CACHE_VERSION || cache.wallet_address != expected_address {
         anyhow::bail!("wallet cache metadata mismatch");
     }
-    if cache.aocl_frontier.leaf_count() != cache.aocl_leaves.len() as u64
-        || cache.aocl_frontier.root() != cache.synced_aocl_root
+    let depth = AOCL_TREE_DEPTH as usize;
+    if cache.aocl_frontier.root() != cache.synced_aocl_root
+        || cache.owned_notes.iter().any(|n| n.auth_path.len() != depth)
     {
         anyhow::bail!("wallet cache tree integrity check failed");
     }
@@ -1178,19 +1278,27 @@ where
     Ok(true)
 }
 
+/// Query spent status of candidate nullifiers padded with cryptographically indistinguishable
+/// Tip5 dummy nullifiers (matching bit-63 Goldilocks distribution) rounded to coarse multiples of 64.
 async fn check_nullifiers_privacy_padded(
     client: &reqwest::Client,
     rpc_base: &str,
     nullifiers: &[String],
 ) -> anyhow::Result<HashSet<String>> {
+    if nullifiers.is_empty() {
+        return Ok(HashSet::new());
+    }
     let mut spent_set: HashSet<String> = HashSet::new();
-    for chunk in nullifiers.chunks(2_048) {
+    for chunk in nullifiers.chunks(1_984) {
         let mut nf_list: Vec<String> = chunk.to_vec();
-        let decoy_count = nf_list.len().clamp(16, 512);
+        // Always add at least 32 Tip5 decoys and pad total batch size to a multiple of 64.
+        let min_total = nf_list.len().saturating_add(32);
+        let padded_total = ((min_total + 63) / 64) * 64;
+        let decoy_count = padded_total.saturating_sub(nf_list.len());
         for _ in 0..decoy_count {
-            let mut rnd = [0u8; 40];
-            getrandom::fill(&mut rnd).map_err(|e| anyhow::anyhow!("OS CSPRNG failed: {e}"))?;
-            nf_list.push(bytes40_to_canonical_zk(&rnd).to_hex());
+            let (rr, _) = NullifierAcc::build_dummy_removal_record()
+                .map_err(|e| anyhow::anyhow!("decoy nullifier RNG failed: {e}"))?;
+            nf_list.push(rr.nullifier_commitment.to_hex());
         }
         for i in (1..nf_list.len()).rev() {
             let mut b = [0u8; 8];
@@ -1211,18 +1319,53 @@ async fn check_nullifiers_privacy_padded(
     Ok(spent_set)
 }
 
-/// Synchronize owned notes via encrypted incremental cache + streaming page-by-page fallback.
-/// Returns `(status, all_owned_notes_with_spent_flag, optional_merkle_tree)`.
+/// Smallest-fit 1-in or 2-in coin selection: avoids unnecessarily locking the wallet's largest note
+/// for 20 blocks (~40 min) on small payments.
+fn select_notes_for_send<'a>(
+    mature_notes: &[&'a OwnedNote],
+    required: u64,
+) -> Option<Vec<&'a OwnedNote>> {
+    let mut asc: Vec<&'a OwnedNote> = mature_notes.to_vec();
+    asc.sort_by_key(|n| n.note.amount);
+
+    // 1. Prefer the smallest single note >= required.
+    if let Some(&single) = asc.iter().find(|n| n.note.amount >= required) {
+        return Some(vec![single]);
+    }
+    // 2. Otherwise find the smallest-sum pair (a, b) with a + b >= required via two-pointer scan.
+    if asc.len() < 2 {
+        return None;
+    }
+    let mut l = 0usize;
+    let mut r = asc.len() - 1;
+    let mut best: Option<(u64, u64, usize, usize)> = None;
+    while l < r {
+        let sum = asc[l].note.amount.saturating_add(asc[r].note.amount);
+        if sum >= required {
+            let key = (sum, asc[r].note.amount, l, r);
+            if best.map(|b| (key.0, key.1) < (b.0, b.1)).unwrap_or(true) {
+                best = Some(key);
+            }
+            r -= 1;
+        } else {
+            l += 1;
+        }
+    }
+    best.map(|(_, _, i, j)| vec![asc[i], asc[j]])
+}
+
+/// Synchronize owned notes via O(1)-RAM incremental Merkle witness cache + streaming fallback.
+/// Returns `(status, all_owned_notes_with_spent_flag)`.
 async fn sync_owned_notes(
     client: &reqwest::Client,
     rpc_base: &str,
+    network: Network,
     keys: &StealthWalletKeys,
     wallet_master: &[u8; 64],
     wallet_path: &Path,
     use_cache: bool,
-    build_merkle_tree: bool,
-) -> anyhow::Result<(NodeStatus, Vec<(OwnedNote, bool)>, Option<LocalAoclTree>)> {
-    let my_addr = keys.public_address().encode();
+) -> anyhow::Result<(NodeStatus, Vec<(OwnedNote, bool)>)> {
+    let my_addr = keys.public_address().encode_for_network(network.is_testnet());
     let vk_enc = Zeroizing::new(keys.view_keys().encode());
     let scanner = keys.scanner();
     let cache_path = wallet_cache_path(wallet_path);
@@ -1242,86 +1385,117 @@ async fn sync_owned_notes(
             .error_for_status()?
             .json()
             .await?;
+        validate_node_status(&status, network, true)?;
         let expected_root = ZkDigest::from_hex(&status.aocl_root)?;
 
-        // Fast path: incremental sync from encrypted local cache (auto-recovers on reorg)
+        // Fast path: incremental sync updating owned note Depth-31 auth paths in O(1) per note.
         if let Some(mut state) = cached.take() {
             if state.synced_height <= status.height {
                 let mut incremental_ok = true;
                 if state.synced_height < status.height {
                     if let Some(start_h) = state.synced_height.checked_add(1) {
+                        let mut tracked: Vec<(u64, AoclAuthPath)> = state
+                            .owned_notes
+                            .iter()
+                            .map(|n| (n.aocl_leaf_index, n.auth_path.clone()))
+                            .collect();
+                        let mut new_owned: Vec<CachedOwnedNote> = Vec::new();
                         incremental_ok =
                             stream_archival_pages(client, rpc_base, start_h, status.height, |page| {
                                 for rec in page {
-                                    let expected_idx = state.aocl_leaves.len() as u64;
+                                    let expected_idx = state.aocl_frontier.leaf_count();
                                     if rec.aocl_leaf_index != expected_idx {
                                         return false;
                                     }
-                                    state.aocl_frontier.append(rec.output.commitment);
-                                    state.aocl_leaves.push(rec.output.commitment);
-                                    if let Ok(Some((note, owner_pk))) =
-                                        scanner.try_scan_output(&rec.output)
+                                    let maybe_mine = scanner
+                                        .try_scan_output(&rec.output)
+                                        .ok()
+                                        .flatten()
+                                        .filter(|(note, _)| note.amount > 0);
+                                    let Ok((idx, path_opt)) = state
+                                        .aocl_frontier
+                                        .try_append_updating_witnesses(
+                                            rec.output.commitment,
+                                            &mut tracked,
+                                            maybe_mine.is_some(),
+                                        )
+                                    else {
+                                        return false;
+                                    };
+                                    if let (Some((note, owner_pk)), Some(auth_path)) =
+                                        (maybe_mine, path_opt)
                                     {
-                                        if note.amount > 0 {
-                                            state.owned_notes.push(CachedOwnedNote {
-                                                block_height: rec.block_height,
-                                                commitment: rec.output.commitment,
-                                                note,
-                                                owner_pk,
-                                                aocl_leaf_index: expected_idx,
-                                            });
-                                        }
+                                        tracked.push((idx, auth_path.clone()));
+                                        new_owned.push(CachedOwnedNote {
+                                            block_height: rec.block_height,
+                                            commitment: rec.output.commitment,
+                                            note,
+                                            owner_pk,
+                                            aocl_leaf_index: idx,
+                                            auth_path,
+                                        });
                                     }
                                 }
                                 true
                             })
                             .await?;
+                        if incremental_ok {
+                            let existing_len = state.owned_notes.len();
+                            for (i, note) in state.owned_notes.iter_mut().enumerate() {
+                                note.auth_path = tracked[i].1.clone();
+                            }
+                            for (i, mut note) in new_owned.into_iter().enumerate() {
+                                note.auth_path = tracked[existing_len + i].1.clone();
+                                state.owned_notes.push(note);
+                            }
+                        }
                     } else {
                         incremental_ok = false;
                     }
                 }
 
                 if incremental_ok && state.aocl_frontier.root() == expected_root {
-                    let changed = state.synced_height != status.height
-                        || state.synced_aocl_root != expected_root;
                     state.synced_height = status.height;
                     state.synced_aocl_root = expected_root;
-                    if use_cache && changed {
-                        if let Err(e) =
-                            save_wallet_cache(&cache_path, &state, wallet_master, vk_enc.as_str())
-                        {
-                            eprintln!("Warning: could not update wallet cache: {e}");
-                        }
-                    }
                     synced_result = Some((status, state));
                     break;
                 }
             }
         }
 
-        // Full streaming scan from block 0 (first run, --no-cache, or post-reorg recovery)
+        // Full streaming scan from block 0 (first run, --no-cache, or post-reorg recovery).
         let mut frontier = AoclFrontier::new();
-        let mut leaves: Vec<ZkDigest> = Vec::new();
+        let mut tracked: Vec<(u64, AoclAuthPath)> = Vec::new();
         let mut owned_cached: Vec<CachedOwnedNote> = Vec::new();
 
         let contiguous = stream_archival_pages(client, rpc_base, 0, status.height, |page| {
             for rec in page {
-                let expected_idx = leaves.len() as u64;
+                let expected_idx = frontier.leaf_count();
                 if rec.aocl_leaf_index != expected_idx {
                     return false;
                 }
-                frontier.append(rec.output.commitment);
-                leaves.push(rec.output.commitment);
-                if let Ok(Some((note, owner_pk))) = scanner.try_scan_output(&rec.output) {
-                    if note.amount > 0 {
-                        owned_cached.push(CachedOwnedNote {
-                            block_height: rec.block_height,
-                            commitment: rec.output.commitment,
-                            note,
-                            owner_pk,
-                            aocl_leaf_index: expected_idx,
-                        });
-                    }
+                let maybe_mine = scanner
+                    .try_scan_output(&rec.output)
+                    .ok()
+                    .flatten()
+                    .filter(|(note, _)| note.amount > 0);
+                let Ok((idx, path_opt)) = frontier.try_append_updating_witnesses(
+                    rec.output.commitment,
+                    &mut tracked,
+                    maybe_mine.is_some(),
+                ) else {
+                    return false;
+                };
+                if let (Some((note, owner_pk)), Some(auth_path)) = (maybe_mine, path_opt) {
+                    tracked.push((idx, auth_path.clone()));
+                    owned_cached.push(CachedOwnedNote {
+                        block_height: rec.block_height,
+                        commitment: rec.output.commitment,
+                        note,
+                        owner_pk,
+                        aocl_leaf_index: idx,
+                        auth_path,
+                    });
                 }
             }
             true
@@ -1339,85 +1513,96 @@ async fn sync_owned_notes(
             );
         }
 
+        for (i, note) in owned_cached.iter_mut().enumerate() {
+            note.auth_path = tracked[i].1.clone();
+        }
         let fresh_state = WalletCachePlaintext {
             version: WALLET_CACHE_VERSION,
             wallet_address: my_addr.clone(),
             synced_height: status.height,
             synced_aocl_root: expected_root,
             aocl_frontier: frontier,
-            aocl_leaves: leaves,
             owned_notes: owned_cached,
+            confirmed_spent: BTreeMap::new(),
         };
-        if use_cache {
-            if let Err(e) =
-                save_wallet_cache(&cache_path, &fresh_state, wallet_master, vk_enc.as_str())
-            {
-                eprintln!("Warning: could not save wallet cache: {e}");
-            }
-        }
         synced_result = Some((status, fresh_state));
         break;
     }
-    drop(vk_enc);
 
-    let (status, state) = synced_result
+    let (status, mut state) = synced_result
         .ok_or_else(|| anyhow::anyhow!("failed to synchronize archival wallet state"))?;
-    let local_aocl = if build_merkle_tree {
-        let mut tree = LocalAoclTree::new();
-        for c in &state.aocl_leaves {
-            tree.append(*c);
-        }
-        if tree.root() != state.synced_aocl_root {
-            anyhow::bail!("local output commitment tree root mismatch");
-        }
-        Some(tree)
-    } else {
-        None
-    };
 
     let mut spend_secret = Zeroizing::new(keys.spend_secret_zk());
     let mut candidates = Vec::with_capacity(state.owned_notes.len());
-    let mut nf_hexes = Vec::with_capacity(state.owned_notes.len());
-    for cnote in state.owned_notes {
+    let mut to_query_hexes: Vec<String> = Vec::new();
+    for cnote in &state.owned_notes {
         let rr = NullifierAcc::build_real_removal_record(
             &cnote.commitment,
             cnote.aocl_leaf_index,
             &spend_secret,
         );
-        let nf_hex = rr.nullifier_commitment.to_hex();
-        nf_hexes.push(nf_hex.clone());
+        let nf = rr.nullifier_commitment;
+        let deeply_spent = state
+            .confirmed_spent
+            .get(&nf)
+            .map(|&spent_h| spent_h.saturating_add(SPENT_FINALITY_CACHE_DEPTH) <= status.height)
+            .unwrap_or(false);
+        let nf_hex = nf.to_hex();
+        if !deeply_spent {
+            to_query_hexes.push(nf_hex.clone());
+        }
         candidates.push((
+            nf,
             nf_hex,
+            deeply_spent,
             OwnedNote {
                 block_height: cnote.block_height,
                 commitment: cnote.commitment,
-                note: cnote.note,
+                note: cnote.note.clone(),
                 owner_pk: cnote.owner_pk,
                 spend_secret: *spend_secret,
                 aocl_leaf_index: cnote.aocl_leaf_index,
+                auth_path: cnote.auth_path.clone(),
             },
         ));
     }
     spend_secret.zeroize();
 
-    let spent_set = check_nullifiers_privacy_padded(client, rpc_base, &nf_hexes).await?;
-    let all_notes: Vec<(OwnedNote, bool)> = candidates
-        .into_iter()
-        .map(|(nf, note)| {
-            let is_spent = spent_set.contains(&nf);
-            (note, is_spent)
-        })
-        .collect();
+    let spent_set = check_nullifiers_privacy_padded(client, rpc_base, &to_query_hexes).await?;
+    let mut all_notes = Vec::with_capacity(candidates.len());
+    for (nf, nf_hex, deeply_spent, note) in candidates {
+        let is_spent = deeply_spent || spent_set.contains(&nf_hex);
+        if is_spent {
+            state.confirmed_spent.entry(nf).or_insert(status.height);
+        } else {
+            state.confirmed_spent.remove(&nf);
+        }
+        all_notes.push((note, is_spent));
+    }
 
-    Ok((status, all_notes, local_aocl))
+    if use_cache {
+        if let Err(e) = save_wallet_cache(&cache_path, &state, wallet_master, vk_enc.as_str()) {
+            eprintln!("Warning: could not update wallet cache: {e}");
+        }
+    }
+    drop(vk_enc);
+
+    Ok((status, all_notes))
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let network: Network = cli.network.into();
 
     match cli.command {
         Commands::Init { force } => {
+            if cli.wallet.exists() && !force {
+                anyhow::bail!(
+                    "refusing to overwrite existing wallet at {} (pass --force to overwrite)",
+                    cli.wallet.display()
+                );
+            }
             let pw = resolve_password(&cli.password, true)?;
             let mut entropy = Zeroizing::new([0u8; 32]);
             getrandom::fill(entropy.as_mut())?;
@@ -1427,14 +1612,14 @@ async fn main() -> anyhow::Result<()> {
             let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
             let pub_addr = keys.public_address();
-            let address = pub_addr.encode();
+            let address = pub_addr.encode_for_network(network.is_testnet());
 
             let wf = encrypt_wallet_file(phrase.as_str(), &address, pw.as_str())?;
             write_wallet_secure(&cli.wallet, &wf, force)?;
             let _ = std::fs::remove_file(wallet_cache_path(&cli.wallet));
             let _ = std::fs::remove_file(wallet_contacts_path(&cli.wallet));
 
-            println!("Wallet saved to {}", cli.wallet.display());
+            println!("Wallet saved to {} ({})", cli.wallet.display(), network.as_str());
             println!("\n24-word seed phrase (write down and store offline):");
             print_mnemonic_grid(phrase.as_str());
             println!("\nAddress:\n{address}");
@@ -1445,6 +1630,12 @@ async fn main() -> anyhow::Result<()> {
             ref mnemonic,
             force,
         } => {
+            if cli.wallet.exists() && !force {
+                anyhow::bail!(
+                    "refusing to overwrite existing wallet at {} (pass --force to overwrite)",
+                    cli.wallet.display()
+                );
+            }
             let phrase = match mnemonic {
                 Some(m) => {
                     eprintln!(
@@ -1466,14 +1657,22 @@ async fn main() -> anyhow::Result<()> {
             let keys = StealthWalletKeys::from_master_seed(seed.as_slice());
             seed.zeroize();
             let pub_addr = keys.public_address();
-            let address = pub_addr.encode();
+            let address = pub_addr.encode_for_network(network.is_testnet());
 
             let norm_phrase = Zeroizing::new(parsed.to_string());
             let wf = encrypt_wallet_file(norm_phrase.as_str(), &address, pw.as_str())?;
             write_wallet_secure(&cli.wallet, &wf, force)?;
             let _ = std::fs::remove_file(wallet_cache_path(&cli.wallet));
+            let contacts_path = wallet_contacts_path(&cli.wallet);
+            if contacts_path.exists() {
+                let _ = std::fs::remove_file(&contacts_path);
+                eprintln!(
+                    "Note: removed previous {} because wallet salt was rotated on recovery.",
+                    contacts_path.display()
+                );
+            }
 
-            println!("Wallet recovered to {}", cli.wallet.display());
+            println!("Wallet recovered to {} ({})", cli.wallet.display(), network.as_str());
             println!("Address:\n{address}");
             println!("Fingerprint: {}", pub_addr.fingerprint());
         }
@@ -1481,7 +1680,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Address { fingerprint } => {
             let wf = load_wallet_meta(&cli.wallet)?;
             if fingerprint {
-                let addr = StealthAddress::decode(&wf.address)?;
+                let addr = StealthAddress::decode_for_network(&wf.address, network.is_testnet())
+                    .or_else(|_| StealthAddress::decode_for_network(&wf.address, !network.is_testnet()))?;
                 println!("{}", addr.fingerprint());
             } else {
                 println!("{}", wf.address);
@@ -1499,8 +1699,9 @@ async fn main() -> anyhow::Result<()> {
                     force,
                 } => {
                     validate_contact_name(name)?;
-                    let parsed = StealthAddress::decode(address)?;
-                    let canonical = parsed.encode();
+                    let parsed =
+                        StealthAddress::decode_for_network(address, network.is_testnet())?;
+                    let canonical = parsed.encode_for_network(network.is_testnet());
                     if contacts.entries.contains_key(name) && !*force {
                         anyhow::bail!(
                             "contact '{name}' already exists (pass --force to overwrite)"
@@ -1516,7 +1717,13 @@ async fn main() -> anyhow::Result<()> {
                     } else {
                         println!("{:<20} {:<21} {}", "Alias", "Fingerprint", "Address");
                         for (name, addr_str) in &contacts.entries {
-                            let fp = StealthAddress::decode(addr_str)
+                            let fp = StealthAddress::decode_for_network(addr_str, network.is_testnet())
+                                .or_else(|_| {
+                                    StealthAddress::decode_for_network(
+                                        addr_str,
+                                        !network.is_testnet(),
+                                    )
+                                })
                                 .map(|a| a.fingerprint())
                                 .unwrap_or_else(|_| "INVALID".to_string());
                             println!("{:<20} {:<21} {}", name, fp, short_addr(addr_str));
@@ -1528,7 +1735,11 @@ async fn main() -> anyhow::Result<()> {
                         .entries
                         .get(name)
                         .ok_or_else(|| anyhow::anyhow!("contact '{name}' not found"))?;
-                    let parsed = StealthAddress::decode(addr_str)?;
+                    let parsed =
+                        StealthAddress::decode_for_network(addr_str, network.is_testnet())
+                            .or_else(|_| {
+                                StealthAddress::decode_for_network(addr_str, !network.is_testnet())
+                            })?;
                     if *address_only {
                         println!("{addr_str}");
                     } else {
@@ -1549,11 +1760,16 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::ExportViewKey => {
             let (_, keys, _) = load_wallet_keys(&cli.wallet, &cli.password)?;
-            let vk = Zeroizing::new(keys.view_keys().encode());
+            let vk = Zeroizing::new(keys.view_keys().encode_for_network(network.is_testnet()));
             println!("{}", vk.as_str());
         }
 
         Commands::WatchBalance { ref view_key } => {
+            let prompt_prefix = if network.is_testnet() {
+                "Watch-only key (skrvtview1...): "
+            } else {
+                "Watch-only key (skrvview1...): "
+            };
             let vk_input = match view_key {
                 Some(v) => {
                     eprintln!(
@@ -1561,11 +1777,11 @@ async fn main() -> anyhow::Result<()> {
                     );
                     Zeroizing::new(v.clone())
                 }
-                None => read_hidden_line("Watch-only key (skrvview1...): ")?,
+                None => read_hidden_line(prompt_prefix)?,
             };
-            let vk = StealthViewKeys::decode(vk_input.as_str())?;
+            let vk = StealthViewKeys::decode_for_network(vk_input.as_str(), network.is_testnet())?;
             let scanner = vk.scanner();
-            let (client, rpc_base) = build_rpc_client(&cli)?;
+            let (client, rpc_base) = build_rpc_client(&cli, network)?;
 
             let mut done = None;
             for attempt in 0..3 {
@@ -1576,6 +1792,7 @@ async fn main() -> anyhow::Result<()> {
                     .error_for_status()?
                     .json()
                     .await?;
+                validate_node_status(&status, network, true)?;
                 let expected_root = ZkDigest::from_hex(&status.aocl_root)?;
 
                 let mut frontier = AoclFrontier::new();
@@ -1591,7 +1808,9 @@ async fn main() -> anyhow::Result<()> {
                                 return false;
                             }
                             expected_idx += 1;
-                            frontier.append(rec.output.commitment);
+                            if frontier.try_append(rec.output.commitment).is_err() {
+                                return false;
+                            }
                             if let Ok(Some((note, _))) = scanner.try_scan_output(&rec.output) {
                                 if note.amount > 0 {
                                     count += 1;
@@ -1631,15 +1850,15 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::Balance => {
             let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
-            let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, all_notes, _) = sync_owned_notes(
+            let (client, rpc_base) = build_rpc_client(&cli, network)?;
+            let (status, all_notes) = sync_owned_notes(
                 &client,
                 &rpc_base,
+                network,
                 &keys,
                 &master,
                 &cli.wallet,
                 !cli.no_cache,
-                false,
             )
             .await?;
 
@@ -1676,15 +1895,15 @@ async fn main() -> anyhow::Result<()> {
 
         Commands::History => {
             let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
-            let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, all_notes, _) = sync_owned_notes(
+            let (client, rpc_base) = build_rpc_client(&cli, network)?;
+            let (status, all_notes) = sync_owned_notes(
                 &client,
                 &rpc_base,
+                network,
                 &keys,
                 &master,
                 &cli.wallet,
                 !cli.no_cache,
-                false,
             )
             .await?;
 
@@ -1715,19 +1934,17 @@ async fn main() -> anyhow::Result<()> {
         Commands::Consolidate { ref max_fee, yes } => {
             let (_, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let max_fee_atomic = parse_skrv_amount(max_fee)?;
-            let (client, rpc_base) = build_rpc_client(&cli)?;
-            let (status, all_notes, local_aocl_opt) = sync_owned_notes(
+            let (client, rpc_base) = build_rpc_client(&cli, network)?;
+            let (status, all_notes) = sync_owned_notes(
                 &client,
                 &rpc_base,
+                network,
                 &keys,
                 &master,
                 &cli.wallet,
                 !cli.no_cache,
-                true,
             )
             .await?;
-            let local_aocl =
-                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local commitment tree"))?;
             let fee = status.uniform_fee;
             if fee > max_fee_atomic {
                 anyhow::bail!(
@@ -1762,12 +1979,32 @@ async fn main() -> anyhow::Result<()> {
                 println!("Cancelled.");
                 return Ok(());
             }
+            // Re-check node status after confirmation so stale anchor or fee spikes don't strand the tx.
+            let fresh: NodeStatus = client
+                .get(format!("{rpc_base}/status"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if fresh.uniform_fee > fee {
+                anyhow::bail!(
+                    "node fee rose from {} to {} SKRV during confirmation; retry to prove at the updated fee",
+                    format_skrv(fee),
+                    format_skrv(fresh.uniform_fee)
+                );
+            }
+            if fresh.height > status.height.saturating_add(4) {
+                anyhow::bail!(
+                    "chain advanced {} blocks during confirmation; retry to prove against a fresh anchor",
+                    fresh.height.saturating_sub(status.height)
+                );
+            }
             let my_addr = keys.public_address();
             broadcast_2in_2out_tx(
                 &client,
                 &rpc_base,
                 &status,
-                &local_aocl,
                 &chosen,
                 &my_addr,
                 &my_addr,
@@ -1786,23 +2023,21 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let (wf, keys, master) = load_wallet_keys(&cli.wallet, &cli.password)?;
             let (recipient, recipient_label) =
-                resolve_recipient(to, &cli.wallet, &master, &keys, &wf.address)?;
+                resolve_recipient(to, network, &cli.wallet, &master, &keys, &wf.address)?;
             let send_atomic = parse_skrv_amount(amount)?;
             let max_fee_atomic = parse_skrv_amount(max_fee)?;
-            let (client, rpc_base) = build_rpc_client(&cli)?;
+            let (client, rpc_base) = build_rpc_client(&cli, network)?;
 
-            let (status, all_notes, local_aocl_opt) = sync_owned_notes(
+            let (status, all_notes) = sync_owned_notes(
                 &client,
                 &rpc_base,
+                network,
                 &keys,
                 &master,
                 &cli.wallet,
                 !cli.no_cache,
-                true,
             )
             .await?;
-            let local_aocl =
-                local_aocl_opt.ok_or_else(|| anyhow::anyhow!("missing local commitment tree"))?;
             let fee = status.uniform_fee;
             if fee > max_fee_atomic {
                 anyhow::bail!(
@@ -1813,28 +2048,21 @@ async fn main() -> anyhow::Result<()> {
             }
             let required = send_atomic.saturating_add(fee);
 
-            let mut mature_notes: Vec<&OwnedNote> = all_notes
+            let mature_notes: Vec<&OwnedNote> = all_notes
                 .iter()
                 .filter(|(n, spent)| !*spent && status.height >= n.note.unlock_height)
                 .map(|(n, _)| n)
                 .collect();
-            mature_notes.sort_by(|a, b| b.note.amount.cmp(&a.note.amount));
 
-            let mut chosen: Vec<&OwnedNote> = Vec::new();
-            let mut in_sum = 0u64;
-            for n in &mature_notes {
-                chosen.push(n);
-                in_sum = in_sum.saturating_add(n.note.amount);
-                if in_sum >= required || chosen.len() == 2 {
-                    break;
-                }
-            }
-            if in_sum < required {
-                let total_mature: u64 = mature_notes.iter().map(|n| n.note.amount).sum();
+            let Some(chosen) = select_notes_for_send(&mature_notes, required) else {
+                let mut desc: Vec<u64> = mature_notes.iter().map(|n| n.note.amount).collect();
+                desc.sort_unstable_by(|a, b| b.cmp(a));
+                let top2_sum: u64 = desc.iter().take(2).copied().sum();
+                let total_mature: u64 = desc.iter().copied().sum();
                 if total_mature >= required {
                     anyhow::bail!(
-                        "insufficient funds in top 2 notes (have {} SKRV in 2 notes, {} SKRV total mature; run `skrv-cli consolidate` first)",
-                        format_skrv(in_sum),
+                        "insufficient funds in any 2 notes (max 2-note spend is {} SKRV, {} SKRV total mature; run `skrv-cli consolidate` first)",
+                        format_skrv(top2_sum),
                         format_skrv(total_mature)
                     );
                 }
@@ -1842,9 +2070,10 @@ async fn main() -> anyhow::Result<()> {
                     "insufficient mature funds: need {} SKRV (incl. {} SKRV fee), have {} SKRV",
                     format_skrv(required),
                     format_skrv(fee),
-                    format_skrv(in_sum)
+                    format_skrv(total_mature)
                 );
-            }
+            };
+            let in_sum: u64 = chosen.iter().map(|n| n.note.amount).sum();
 
             let change = in_sum - required;
             let summary = format!(
@@ -1860,13 +2089,33 @@ async fn main() -> anyhow::Result<()> {
                 println!("Cancelled.");
                 return Ok(());
             }
+            // Re-check node status after confirmation before spending CPU on STARK proof.
+            let fresh: NodeStatus = client
+                .get(format!("{rpc_base}/status"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if fresh.uniform_fee > fee {
+                anyhow::bail!(
+                    "node fee rose from {} to {} SKRV during confirmation; retry to prove at the updated fee",
+                    format_skrv(fee),
+                    format_skrv(fresh.uniform_fee)
+                );
+            }
+            if fresh.height > status.height.saturating_add(4) {
+                anyhow::bail!(
+                    "chain advanced {} blocks during confirmation; retry to prove against a fresh anchor",
+                    fresh.height.saturating_sub(status.height)
+                );
+            }
 
             let my_addr = keys.public_address();
             broadcast_2in_2out_tx(
                 &client,
                 &rpc_base,
                 &status,
-                &local_aocl,
                 &chosen,
                 &recipient,
                 &my_addr,
@@ -1886,7 +2135,6 @@ async fn broadcast_2in_2out_tx(
     client: &reqwest::Client,
     rpc_base: &str,
     status: &NodeStatus,
-    local_aocl: &LocalAoclTree,
     chosen: &[&OwnedNote],
     primary_recipient: &StealthAddress,
     change_addr: &StealthAddress,
@@ -1913,9 +2161,13 @@ async fn broadcast_2in_2out_tx(
         -> anyhow::Result<(TxInputData, NoteWitness, Option<AoclAuthPath>)> {
         match opt {
             Some(n) => {
-                let path = local_aocl.auth_path(n.aocl_leaf_index).ok_or_else(|| {
-                    anyhow::anyhow!("missing local Merkle path for leaf {}", n.aocl_leaf_index)
-                })?;
+                if n.auth_path.len() != AOCL_TREE_DEPTH as usize {
+                    anyhow::bail!(
+                        "invalid cached Merkle path length for leaf {}",
+                        n.aocl_leaf_index
+                    );
+                }
+                let path = n.auth_path.clone();
                 let rr = NullifierAcc::build_real_removal_record(
                     &n.commitment,
                     n.aocl_leaf_index,
@@ -2079,7 +2331,10 @@ mod tests {
 
         let (out0, note0, pk0) = keys.public_address().create_stealth_output(123_456, 61).unwrap();
         let mut frontier = AoclFrontier::new();
-        let idx = frontier.append(out0.commitment);
+        let (idx, path_opt) = frontier
+            .try_append_updating_witnesses(out0.commitment, &mut [], true)
+            .unwrap();
+        let auth_path = path_opt.unwrap();
         let root = frontier.root();
 
         let state = WalletCachePlaintext {
@@ -2088,22 +2343,23 @@ mod tests {
             synced_height: 1,
             synced_aocl_root: root,
             aocl_frontier: frontier,
-            aocl_leaves: vec![out0.commitment],
             owned_notes: vec![CachedOwnedNote {
                 block_height: 1,
                 commitment: out0.commitment,
                 note: note0,
                 owner_pk: pk0,
                 aocl_leaf_index: idx,
+                auth_path,
             }],
+            confirmed_spent: BTreeMap::new(),
         };
 
         let enc = encrypt_wallet_cache(&state, &master, &vk_enc).unwrap();
         let dec = decrypt_wallet_cache(&enc, &master, &vk_enc, &addr).unwrap();
         assert_eq!(dec.synced_height, 1);
         assert_eq!(dec.synced_aocl_root, root);
-        assert_eq!(dec.aocl_leaves.len(), 1);
         assert_eq!(dec.owned_notes.len(), 1);
+        assert_eq!(dec.owned_notes[0].auth_path.len(), AOCL_TREE_DEPTH as usize);
         assert_eq!(dec.owned_notes[0].note.amount, 123_456);
         assert_eq!(dec.owned_notes[0].block_height, 1);
 
@@ -2134,6 +2390,7 @@ mod tests {
         assert!(validate_contact_name("bad alias").is_err());
         assert!(validate_contact_name("skrv1anything").is_err());
         assert!(validate_contact_name("SKRV1UPPER").is_err());
+        assert!(validate_contact_name("skrvt1testnet").is_err());
 
         let owner = StealthWalletKeys::from_master_seed(b"contacts-owner-seed-material-32!");
         let alice = StealthWalletKeys::from_master_seed(b"contacts-alice-seed-material-32!");
@@ -2171,5 +2428,49 @@ mod tests {
         raw_ct[0] ^= 0x01;
         tampered.ciphertext_hex = hex::encode(raw_ct);
         assert!(decrypt_wallet_contacts(&tampered, &master, &vk_enc, &owner_addr).is_err());
+    }
+
+    #[test]
+    fn test_smallest_fit_coin_selection_preserves_large_notes() {
+        let mk = |amount: u64| OwnedNote {
+            block_height: 1,
+            note: NotePlaintext {
+                amount,
+                randomness: ZkDigest::ZERO,
+                unlock_height: 1,
+                one_time_salt: ZkDigest::ZERO,
+            },
+            owner_pk: ZkDigest::ZERO,
+            spend_secret: ZkDigest::ZERO,
+            aocl_leaf_index: 0,
+            commitment: ZkDigest::ZERO,
+            auth_path: vec![],
+        };
+        let n1 = mk(100_000_000); // 1 SKRV
+        let n2 = mk(10_000_000_000); // 100 SKRV
+        let n3 = mk(50_000_000); // 0.5 SKRV
+        let all = vec![&n2, &n1, &n3];
+
+        // Paying 0.2 SKRV should pick the 0.5 SKRV note, NOT lock the 100 SKRV note!
+        let c1 = select_notes_for_send(&all, 20_000_000).unwrap();
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].note.amount, 50_000_000);
+
+        // Paying 1.2 SKRV should pick the (0.5 + 1.0) pair, NOT lock the 100 SKRV note!
+        let c2 = select_notes_for_send(&all, 120_000_000).unwrap();
+        assert_eq!(c2.len(), 2);
+        let sum2: u64 = c2.iter().map(|n| n.note.amount).sum();
+        assert_eq!(sum2, 150_000_000);
+
+        // Tip5 dummy nullifiers have natural bit-63 distribution (not all zero!)
+        let mut saw_msb_set = false;
+        for _ in 0..32 {
+            let (rr, _) = NullifierAcc::build_dummy_removal_record().unwrap();
+            if rr.nullifier_commitment.0.iter().any(|&w| (w >> 63) == 1) {
+                saw_msb_set = true;
+                break;
+            }
+        }
+        assert!(saw_msb_set, "Tip5 decoy nullifiers must match real MSB distribution");
     }
 }

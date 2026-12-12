@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,9 +28,29 @@ jobs:
           targets: x86_64-unknown-linux-gnu
 
       - name: Build release binaries (Linux x86_64)
-        env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ runner.temp }}=/tmp --remap-path-prefix=/home/runner=/build --remap-path-prefix=/home/runner/.cargo=/cargo"
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+        run: |
+          CARGO_DIR="${CARGO_HOME:-$HOME/.cargo}"
+          RUNNER_TMP="${RUNNER_TEMP:-/tmp}"
+          SEP=$'\x1f'
+          # rustc applies the last matching --remap-path-prefix rule, so broader
+          # prefixes ($HOME) precede more specific subpaths ($CARGO_DIR, $PWD).
+          export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build${SEP}--remap-path-prefix=${RUNNER_TMP}=/tmp${SEP}--remap-path-prefix=${CARGO_DIR}=/cargo${SEP}--remap-path-prefix=${PWD}=/skerv${SEP}-C${SEP}force-frame-pointers=no"
+          export CFLAGS="-ffile-prefix-map=${PWD}=/skerv -ffile-prefix-map=${CARGO_DIR}=/cargo -ffile-prefix-map=${HOME}=/build"
+          export CXXFLAGS="${CFLAGS}"
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+
+      - name: Verify Linux binaries contain no host paths
+        run: |
+          USER_NAME="$(whoami)"
+          for bin in target/x86_64-unknown-linux-gnu/release/skrvd \
+                     target/x86_64-unknown-linux-gnu/release/skrv-miner \
+                     target/x86_64-unknown-linux-gnu/release/skrv-cli; do
+            if strings -a "$bin" | grep -F -e "/${USER_NAME}/" -e "$HOME" -e "$PWD" >/dev/null; then
+              echo "Host path leak detected in $bin"
+              strings -a "$bin" | grep -F -e "/${USER_NAME}/" -e "$HOME" -e "$PWD" | head -n 5
+              exit 1
+            fi
+          done
 
       - name: Stage Linux binaries
         run: |
@@ -58,9 +78,42 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Build release binaries (Windows x86_64)
-        env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/skerv --remap-path-prefix=${{ env.CARGO_HOME }}=/cargo"
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoDir = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $workspaceDir = (Get-Location).Path
+          $sep = [char]0x1f
+          $flags = @(
+            "--remap-path-prefix=$env:USERPROFILE=/build",
+            "--remap-path-prefix=$env:TEMP=/tmp",
+            "--remap-path-prefix=$cargoDir=/cargo",
+            "--remap-path-prefix=$workspaceDir=/skerv",
+            "-C",
+            "force-frame-pointers=no"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+
+      - name: Verify Windows binaries contain no host paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $workspaceDir = (Get-Location).Path
+          $needles = @($env:USERPROFILE, $workspaceDir, "\$env:USERNAME\")
+          foreach ($bin in @(
+            "target\x86_64-pc-windows-msvc\release\skrvd.exe",
+            "target\x86_64-pc-windows-msvc\release\skrv-miner.exe",
+            "target\x86_64-pc-windows-msvc\release\skrv-cli.exe"
+          )) {
+            $fullBin = Join-Path $workspaceDir $bin
+            $raw = [System.IO.File]::ReadAllText($fullBin, [System.Text.Encoding]::ASCII)
+            foreach ($needle in $needles) {
+              if ($needle -and $raw.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Host path leak '$needle' detected in $bin"
+              }
+            }
+          }
 
       - name: Stage Windows binaries
         shell: bash
@@ -99,6 +152,8 @@ jobs:
     needs: [build-linux, build-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4

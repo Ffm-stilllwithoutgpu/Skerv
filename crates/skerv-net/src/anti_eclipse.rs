@@ -23,38 +23,70 @@ pub enum PeerClass {
 }
 
 pub fn classify_multiaddr(addr: &Multiaddr) -> PeerClass {
+    let mut has_onion = false;
+    let mut has_clearnet = false;
     for proto in addr.iter() {
         match proto {
-            Protocol::Onion(_, _) | Protocol::Onion3(_) => return PeerClass::OnionOrI2p,
+            Protocol::Onion(_, _) | Protocol::Onion3(_) => has_onion = true,
             Protocol::Dns(ref name) | Protocol::Dns4(ref name) | Protocol::Dns6(ref name) => {
                 let norm = name.trim_end_matches('.').to_ascii_lowercase();
                 if norm.ends_with(".onion") || norm.ends_with(".i2p") {
-                    return PeerClass::OnionOrI2p;
+                    has_onion = true;
+                } else {
+                    has_clearnet = true;
                 }
             }
+            Protocol::Ip4(_) | Protocol::Ip6(_) => has_clearnet = true,
             _ => {}
         }
     }
-    PeerClass::Clearnet
+    if has_onion && !has_clearnet {
+        PeerClass::OnionOrI2p
+    } else {
+        PeerClass::Clearnet
+    }
 }
 
-/// Returns `true` only for routable network multiaddrs (rejects `/memory/...`, private/loopback IPs
-/// for PEX poisoning prevention unless in Tor mode where `.onion`/`.i2p` is required).
+/// Returns `true` only for clean, unambiguous single-network-layer routable multiaddrs
+/// (rejects multi-protocol crafted addresses like `/onion3/.../ip4/.../tcp/...`, `/memory/...`,
+/// and private/loopback IPs for PEX poisoning prevention).
 pub fn is_valid_pex_addr(addr: &Multiaddr, tor_only: bool) -> bool {
-    let mut has_network = false;
-    let mut has_port = false;
+    is_valid_pex_addr_with_proxy(addr, tor_only, tor_only)
+}
+
+/// Same as `is_valid_pex_addr`, additionally permitting `.onion`/`.i2p` addresses when a
+/// SOCKS5 proxy is configured without `tor_only`.
+pub fn is_valid_pex_addr_with_proxy(addr: &Multiaddr, tor_only: bool, has_proxy: bool) -> bool {
+    let mut net_count: usize = 0;
+    let mut port_count: usize = 0;
+    let mut is_hidden = false;
+    let mut is_clearnet = false;
+
     for proto in addr.iter() {
         match proto {
             Protocol::Onion3(_) | Protocol::Onion(_, _) => {
-                return tor_only;
+                if !tor_only && !has_proxy {
+                    return false;
+                }
+                net_count += 1;
+                port_count += 1;
+                is_hidden = true;
             }
             Protocol::Dns(ref name) | Protocol::Dns4(ref name) | Protocol::Dns6(ref name) => {
                 let norm = name.trim_end_matches('.').to_ascii_lowercase();
-                let is_hidden = norm.ends_with(".onion") || norm.ends_with(".i2p");
-                if is_hidden != tor_only {
-                    return false;
+                let hidden = norm.ends_with(".onion") || norm.ends_with(".i2p");
+                if hidden {
+                    if !tor_only && !has_proxy {
+                        return false;
+                    }
+                    is_hidden = true;
+                } else {
+                    if tor_only {
+                        return false;
+                    }
+                    is_clearnet = true;
                 }
-                has_network = true;
+                net_count += 1;
             }
             Protocol::Ip4(ip) => {
                 if tor_only
@@ -66,7 +98,8 @@ pub fn is_valid_pex_addr(addr: &Multiaddr, tor_only: bool) -> bool {
                 {
                     return false;
                 }
-                has_network = true;
+                net_count += 1;
+                is_clearnet = true;
             }
             Protocol::Ip6(ip) => {
                 if tor_only
@@ -78,13 +111,21 @@ pub fn is_valid_pex_addr(addr: &Multiaddr, tor_only: bool) -> bool {
                 {
                     return false;
                 }
-                has_network = true;
+                net_count += 1;
+                is_clearnet = true;
             }
-            Protocol::Tcp(_) | Protocol::Udp(_) => has_port = true,
-            _ => {}
+            Protocol::Tcp(p) | Protocol::Udp(p) => {
+                if p == 0 {
+                    return false;
+                }
+                port_count += 1;
+            }
+            Protocol::QuicV1 | Protocol::P2p(_) => {}
+            _ => return false,
         }
     }
-    has_network && has_port
+
+    net_count == 1 && port_count == 1 && !(is_hidden && is_clearnet)
 }
 
 pub fn extract_ipv4(addr: &Multiaddr) -> Option<Ipv4Addr> {
@@ -372,6 +413,15 @@ mod tests {
         let onion: Multiaddr = "/dns/skervexample.onion/tcp/19471".parse().unwrap();
         assert!(!tor_guard.can_dial_outbound(&p1, &a1));
         assert!(tor_guard.can_dial_outbound(&p1, &onion));
+
+        // Crafted multi-protocol address (/dns/x.onion/ip4/clearnet/tcp/19471) MUST be rejected!
+        let crafted: Multiaddr = "/dns/skervexample.onion/ip4/203.0.113.5/tcp/19471"
+            .parse()
+            .unwrap();
+        assert_eq!(classify_multiaddr(&crafted), PeerClass::Clearnet);
+        assert!(!is_valid_pex_addr(&crafted, true));
+        assert!(!is_valid_pex_addr(&crafted, false));
+        assert!(!tor_guard.can_dial_outbound(&p1, &crafted));
 
         // Misbehavior scorer auto-bans at threshold (100 points)
         let mut scorer = PeerScorer::new();

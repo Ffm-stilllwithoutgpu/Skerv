@@ -257,7 +257,7 @@ pub enum StarkError {
 }
 
 /// Private witness for a single input or output note (zeroized on drop).
-#[derive(Clone, Debug, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct NoteWitness {
     #[zeroize(skip)]
     pub is_dummy: bool,
@@ -272,6 +272,16 @@ pub struct NoteWitness {
     pub one_time_salt: ZkDigest,
     /// Leaf index in the Depth-31 commitment tree (for real inputs).
     pub aocl_leaf_index: u64,
+}
+
+impl std::fmt::Debug for NoteWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoteWitness")
+            .field("is_dummy", &self.is_dummy)
+            .field("amount", &"<redacted>")
+            .field("spend_secret", &"<redacted>")
+            .finish()
+    }
 }
 
 impl NoteWitness {
@@ -337,11 +347,21 @@ impl TxPublicInputs {
 }
 
 /// Complete private witness for a 2-in / 2-out transaction (zeroized on drop).
-#[derive(Clone, Debug, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct TxWitness {
     pub inputs: [NoteWitness; TX_INPUT_COUNT],
     pub outputs: [NoteWitness; TX_OUTPUT_COUNT],
     pub fee: u64,
+}
+
+impl std::fmt::Debug for TxWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxWitness")
+            .field("inputs", &"<redacted>")
+            .field("outputs", &"<redacted>")
+            .field("fee", &self.fee)
+            .finish()
+    }
 }
 
 /// Serialized Triton VM 9.1.0 zero-knowledge STARK proof (160-bit conjectured security).
@@ -376,22 +396,38 @@ fn decode_triton_proof(bytes: &[u8]) -> Result<Proof, StarkError> {
 }
 
 impl StarkProof {
+    /// Fixed-width canonical encoding (`version: u16 LE || len: u32 LE || triton_proof`).
+    /// Eliminates varint malleability completely.
     pub fn to_bytes(&self) -> Result<Vec<u8>, StarkError> {
-        bincode::serde::encode_to_vec(self, bincode::config::standard())
-            .map_err(|_| StarkError::SerializationError)
+        let total = 6usize
+            .checked_add(self.triton_proof.len())
+            .ok_or(StarkError::SerializationError)?;
+        if total > MAX_STARK_PROOF_SIZE {
+            return Err(StarkError::SerializationError);
+        }
+        let proof_len =
+            u32::try_from(self.triton_proof.len()).map_err(|_| StarkError::SerializationError)?;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&proof_len.to_le_bytes());
+        out.extend_from_slice(&self.triton_proof);
+        Ok(out)
     }
 
+    /// Strictly decode the canonical fixed-width STARK proof framing.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StarkError> {
-        if bytes.len() > MAX_STARK_PROOF_SIZE {
+        if bytes.len() < 6 || bytes.len() > MAX_STARK_PROOF_SIZE {
             return Err(StarkError::InvalidProof);
         }
-        let cfg = bincode::config::standard().with_limit::<MAX_STARK_PROOF_SIZE>();
-        let (proof, read): (Self, usize) =
-            bincode::serde::decode_from_slice(bytes, cfg).map_err(|_| StarkError::InvalidProof)?;
-        if read != bytes.len() || proof.triton_proof.len() > MAX_STARK_PROOF_SIZE {
+        let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let proof_len = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        if proof_len == 0 || bytes.len() != 6usize.saturating_add(proof_len) {
             return Err(StarkError::InvalidProof);
         }
-        Ok(proof)
+        Ok(Self {
+            version,
+            triton_proof: bytes[6..].to_vec(),
+        })
     }
 }
 
@@ -464,6 +500,9 @@ impl StarkProver {
                     min_unlock_height: min_out_unlock,
                 });
             }
+            if out.unlock_height >= BFieldElement::P {
+                return Err(StarkError::NonCanonicalPublicInputs);
+            }
         }
         if witness.fee > EXACT_MAX_SUPPLY || witness.fee != public_inputs.fee {
             return Err(StarkError::RangeCheckFailed {
@@ -480,8 +519,32 @@ impl StarkProver {
         }
 
         let claim = public_inputs.to_claim()?;
-        let mut secret_tokens: Vec<BFieldElement> = Vec::with_capacity(64);
-        let mut secret_digests: Vec<Digest> = Vec::with_capacity((AOCL_TREE_DEPTH as usize) * 2);
+        struct SecretWitnessGuard {
+            tokens: Vec<BFieldElement>,
+            digests: Vec<Digest>,
+        }
+        impl Drop for SecretWitnessGuard {
+            fn drop(&mut self) {
+                for elem in &mut self.tokens {
+                    // SAFETY: `elem` is a valid mutable reference to an initialized `BFieldElement`.
+                    unsafe {
+                        std::ptr::write_volatile(elem, BFieldElement::new(0));
+                    }
+                }
+                for dig in &mut self.digests {
+                    // SAFETY: `dig` is a valid mutable reference to an initialized `Digest`.
+                    unsafe {
+                        std::ptr::write_volatile(dig, Digest::default());
+                    }
+                }
+            }
+        }
+        let mut guard = SecretWitnessGuard {
+            tokens: Vec::with_capacity(64),
+            digests: Vec::with_capacity((AOCL_TREE_DEPTH as usize) * 2),
+        };
+        let secret_tokens = &mut guard.tokens;
+        let secret_digests = &mut guard.digests;
 
         // Populate secret input witnesses and Depth-31 Merkle sibling digests
         for (inp, path_opt) in witness.inputs.iter().zip(input_auth_paths.into_iter()) {
@@ -496,9 +559,9 @@ impl StarkProver {
                 let dummy_sk = random_digest()?;
                 let dummy_rand = zk_to_digest(&inp.randomness)
                     .ok_or_else(|| StarkError::ProvingFailed("non-canonical dummy randomness".into()))?;
-                push_digest_rev(&mut secret_tokens, dummy_salt);
-                push_digest_rev(&mut secret_tokens, dummy_sk);
-                push_digest_rev(&mut secret_tokens, dummy_rand);
+                push_digest_rev(secret_tokens, dummy_salt);
+                push_digest_rev(secret_tokens, dummy_sk);
+                push_digest_rev(secret_tokens, dummy_rand);
 
                 for _ in 0..AOCL_TREE_DEPTH {
                     secret_digests.push(random_digest()?);
@@ -523,9 +586,9 @@ impl StarkProver {
                     .ok_or_else(|| StarkError::ProvingFailed("non-canonical spend_secret".into()))?;
                 let rand_d = zk_to_digest(&inp.randomness)
                     .ok_or_else(|| StarkError::ProvingFailed("non-canonical input randomness".into()))?;
-                push_digest_rev(&mut secret_tokens, salt_d);
-                push_digest_rev(&mut secret_tokens, sk_d);
-                push_digest_rev(&mut secret_tokens, rand_d);
+                push_digest_rev(secret_tokens, salt_d);
+                push_digest_rev(secret_tokens, sk_d);
+                push_digest_rev(secret_tokens, rand_d);
 
                 for sib in &path {
                     let sib_d = zk_to_digest(sib)
@@ -543,26 +606,13 @@ impl StarkProver {
                 .ok_or_else(|| StarkError::ProvingFailed("non-canonical output randomness".into()))?;
             let pk_d = zk_to_digest(&out.owner_pk)
                 .ok_or_else(|| StarkError::ProvingFailed("non-canonical output owner_pk".into()))?;
-            push_digest_rev(&mut secret_tokens, rand_d);
-            push_digest_rev(&mut secret_tokens, pk_d);
+            push_digest_rev(secret_tokens, rand_d);
+            push_digest_rev(secret_tokens, pk_d);
         }
 
-        let non_determinism =
-            NonDeterminism::new(secret_tokens.clone()).with_digests(secret_digests.clone());
-
-        // Scrub temporary secret witness buffers from heap memory
-        for elem in &mut secret_tokens {
-            // SAFETY: `elem` is a valid mutable reference to an initialized `BFieldElement`.
-            unsafe {
-                std::ptr::write_volatile(elem, BFieldElement::new(0));
-            }
-        }
-        for dig in &mut secret_digests {
-            // SAFETY: `dig` is a valid mutable reference to an initialized `Digest`.
-            unsafe {
-                std::ptr::write_volatile(dig, Digest::default());
-            }
-        }
+        let non_determinism = NonDeterminism::new(std::mem::take(&mut guard.tokens))
+            .with_digests(std::mem::take(&mut guard.digests));
+        drop(guard);
 
         let stark = Stark::default();
         debug_assert!(stark.security_level >= 160);
@@ -571,10 +621,10 @@ impl StarkProver {
             .map_err(|e| StarkError::ProvingFailed(format!("Triton VM proving failed: {e}")))?;
 
         let triton_proof = encode_triton_proof(&proof);
-        if triton_proof.len() > MAX_STARK_PROOF_SIZE {
+        if triton_proof.len().saturating_add(6) > MAX_STARK_PROOF_SIZE {
             return Err(StarkError::ProvingFailed(format!(
                 "generated proof ({} bytes) exceeds MAX_STARK_PROOF_SIZE ({MAX_STARK_PROOF_SIZE})",
-                triton_proof.len()
+                triton_proof.len().saturating_add(6)
             )));
         }
 

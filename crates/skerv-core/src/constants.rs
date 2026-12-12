@@ -32,6 +32,9 @@ pub const ACTIVE_EMISSION_ERAS: u64 = 30;
 pub const FEE_FLOOR: u64 = 1_000; // 0.00001 SKRV
 pub const TARGET_BLOCK_SIZE: usize = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_BLOCK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB
+/// Deterministic consensus weight per fixed 2-in/2-out transaction (independent of
+/// randomized STARK proof byte length and invariant under archival proof pruning).
+pub const CONSENSUS_TX_WEIGHT_BYTES: usize = 65_536; // 64 KiB (32 tx = 2 MiB target)
 pub const FEE_SMOOTHING_WINDOW: usize = 100; // 100-slot FIFO ring buffer
 
 /// Transaction shape & maturity rules.
@@ -46,7 +49,6 @@ pub const COINBASE_MATURITY: u64 = 60; // 60 confirmations (~2 hours)
 /// guaranteed >= 10 confirmations even if created against the oldest valid anchor.
 pub const MUTATOR_SET_ANCHOR_WINDOW: usize = 10; // Last 10 blocks (~20 min)
 pub const MIN_OUTPUT_UNLOCK_OFFSET: u64 = (MUTATOR_SET_ANCHOR_WINDOW as u64) + TRANSFER_MATURITY; // 20 blocks (~40 min)
-pub const SWBF_NUM_TRIALS: usize = 45; // 45 pseudorandom Bloom filter indices per removal record
 
 /// Default seed peer multiaddrs (empty until public seed nodes are operated).
 pub const MAINNET_SEED_NODES: &[&str] = &[];
@@ -71,6 +73,14 @@ pub fn default_data_dir() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from("./skerv-data")
+}
+
+/// Network-scoped default data directory (`~/.skerv` for mainnet, `~/.skerv/testnet` for testnet).
+pub fn default_data_dir_for_network(network: crate::Network) -> std::path::PathBuf {
+    match network {
+        crate::Network::Mainnet => default_data_dir(),
+        crate::Network::Testnet => default_data_dir().join("testnet"),
+    }
 }
 
 /// Consensus & ASERT difficulty parameters.

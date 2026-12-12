@@ -1,26 +1,47 @@
 //! `skrv-miner` — Skerv (SKRV) CPU RandomX miner.
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
-use skerv_core::{default_data_dir, Block, Hash};
-use skerv_pow::{PowMode, RandomXEngine};
+use skerv_core::{default_data_dir_for_network, Block, Hash, Network};
+use skerv_pow::{PowMode, RandomXEngine, RandomXWorker};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    mpsc as std_mpsc, Arc,
 };
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use tracing::{error, info, warn};
 
 const MAX_TEMPLATE_AGE_SECS: u64 = 30;
+const MAX_SUBMIT_RETRIES: usize = 5;
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CliNetwork {
+    Mainnet,
+    Testnet,
+}
+
+impl From<CliNetwork> for Network {
+    fn from(n: CliNetwork) -> Self {
+        match n {
+            CliNetwork::Mainnet => Network::Mainnet,
+            CliNetwork::Testnet => Network::Testnet,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "skrv-miner", version, about = "Skerv (SKRV) CPU RandomX miner")]
 struct Args {
-    /// Local skrvd RPC URL (ignored when --rpc-unix is set).
-    #[arg(long, default_value = "http://127.0.0.1:19472")]
-    rpc: String,
+    /// Network to mine on (mainnet uses skrv1... / port 19472; testnet uses skrvt1... / port 29472).
+    #[arg(long, value_enum, default_value = "mainnet")]
+    network: CliNetwork,
+
+    /// Local skrvd RPC URL (default: http://127.0.0.1:19472 mainnet, :29472 testnet; ignored with --rpc-unix).
+    #[arg(long)]
+    rpc: Option<String>,
 
     /// Unix socket path for local RPC.
     #[arg(long)]
@@ -31,10 +52,10 @@ struct Args {
     rpc_cookie: Option<PathBuf>,
 
     /// Explicit RPC bearer token (overrides --rpc-cookie).
-    #[arg(long, env = "SKERV_RPC_TOKEN")]
+    #[arg(long, env = "SKERV_RPC_TOKEN", hide_env_values = true)]
     rpc_token: Option<String>,
 
-    /// Miner receiving address (`skrv1...`).
+    /// Miner receiving address (`skrv1...` mainnet, `skrvt1...` testnet).
     #[arg(long)]
     address: Option<String>,
 
@@ -47,11 +68,11 @@ struct Args {
     threads: usize,
 
     /// Use RandomX Fast mode (~2.1 GiB RAM; default is Light mode ~256 MiB RAM).
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "light")]
     fast: bool,
 
     /// Explicitly select RandomX Light mode (~256 MiB RAM; default).
-    #[arg(long, default_value_t = false, hide = true)]
+    #[arg(long, default_value_t = false, hide = true, conflicts_with = "fast")]
     light: bool,
 
     /// Stop after mining this many blocks (0 = run continuously).
@@ -86,40 +107,62 @@ fn random_nonce_offset() -> anyhow::Result<u64> {
     Ok(u64::from_le_bytes(buf))
 }
 
-fn resolve_miner_address(args: &Args) -> anyhow::Result<String> {
-    if let Some(ref addr) = args.address {
-        let trimmed = addr.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
+fn validate_address_shape(addr: &str, network: Network) -> anyhow::Result<()> {
+    let expected_prefix = if network.is_testnet() { "skrvt1" } else { "skrv1" };
+    if !addr.starts_with(expected_prefix) {
+        anyhow::bail!(
+            "invalid miner address for {}: must start with '{expected_prefix}'",
+            network.as_str()
+        );
     }
-    let path = args
-        .address_file
-        .clone()
-        .unwrap_or_else(|| default_data_dir().join("miner.address"));
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                anyhow::bail!("miner address file {} is empty", path.display());
-            }
-            Ok(trimmed.to_string())
-        }
-        Err(e) => anyhow::bail!(
-            "no miner address provided: pass --address <ADDR>, --address-file <PATH>, or save your address to {} ({e})",
-            path.display()
-        ),
+    if !(2_100..=2_350).contains(&addr.len()) {
+        anyhow::bail!(
+            "invalid miner address length ({} chars; expected ~2,213 Base58 chars)",
+            addr.len()
+        );
     }
+    Ok(())
 }
 
-fn load_rpc_token(args: &Args) -> anyhow::Result<String> {
+fn resolve_miner_address(args: &Args, network: Network) -> anyhow::Result<String> {
+    let addr = if let Some(ref addr) = args.address {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else {
+            anyhow::bail!("--address cannot be empty");
+        }
+    } else {
+        let path = args
+            .address_file
+            .clone()
+            .unwrap_or_else(|| default_data_dir_for_network(network).join("miner.address"));
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("miner address file {} is empty", path.display());
+                }
+                trimmed.to_string()
+            }
+            Err(e) => anyhow::bail!(
+                "no miner address provided: pass --address <ADDR>, --address-file <PATH>, or save your address to {} ({e})",
+                path.display()
+            ),
+        }
+    };
+    validate_address_shape(&addr, network)?;
+    Ok(addr)
+}
+
+fn load_rpc_token(args: &Args, network: Network) -> anyhow::Result<String> {
     if let Some(ref t) = args.rpc_token {
         return Ok(t.trim().to_string());
     }
     let cookie_path = args
         .rpc_cookie
         .clone()
-        .unwrap_or_else(|| default_data_dir().join(".rpc_cookie"));
+        .unwrap_or_else(|| default_data_dir_for_network(network).join(".rpc_cookie"));
     let raw = std::fs::read_to_string(&cookie_path).map_err(|e| {
         anyhow::anyhow!(
             "failed to read RPC cookie at {} ({e}); start skrvd or pass --rpc-cookie / --rpc-token",
@@ -129,7 +172,11 @@ fn load_rpc_token(args: &Args) -> anyhow::Result<String> {
     Ok(raw.trim().to_string())
 }
 
-fn build_rpc_client(args: &Args, token: &str) -> anyhow::Result<(reqwest::Client, String)> {
+fn build_rpc_client(
+    args: &Args,
+    network: Network,
+    token: &str,
+) -> anyhow::Result<(reqwest::Client, String)> {
     let mut headers = HeaderMap::new();
     headers.insert(
         AUTHORIZATION,
@@ -152,10 +199,88 @@ fn build_rpc_client(args: &Args, token: &str) -> anyhow::Result<(reqwest::Client
             anyhow::bail!("--rpc-unix is only supported on Unix systems");
         }
     } else {
-        args.rpc.trim_end_matches('/').to_string()
+        let default_url = format!("http://127.0.0.1:{}", network.default_rpc_port());
+        args.rpc
+            .as_deref()
+            .unwrap_or(&default_url)
+            .trim_end_matches('/')
+            .to_string()
     };
 
     Ok((builder.build()?, base_url))
+}
+
+struct WorkerJob {
+    blk: Block,
+    seed_key: Hash,
+    target: u128,
+    start_nonce: u64,
+    step: u64,
+    stop_flag: Arc<AtomicBool>,
+    hashes: Arc<AtomicU64>,
+    done_tx: oneshot::Sender<Result<Option<Block>, String>>,
+}
+
+/// Spawn persistent OS worker threads that retain their `RandomXWorker` across 30s template
+/// refreshes (reinitializing only when the 2,048-block RandomX epoch `seed_key` changes).
+fn spawn_persistent_workers(
+    num_threads: usize,
+    engine: Arc<RandomXEngine>,
+) -> Vec<std_mpsc::SyncSender<WorkerJob>> {
+    let mut senders = Vec::with_capacity(num_threads);
+    for tid in 0..num_threads {
+        let (tx, rx) = std_mpsc::sync_channel::<WorkerJob>(1);
+        let eng = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let mut cached: Option<(Hash, RandomXWorker)> = None;
+            while let Ok(mut job) = rx.recv() {
+                let needs_new = cached
+                    .as_ref()
+                    .map(|(k, _)| *k != job.seed_key)
+                    .unwrap_or(true);
+                if needs_new {
+                    // Drop old worker BEFORE creating new one so Fast-mode epoch memory frees cleanly.
+                    cached = None;
+                    match eng.try_create_worker(job.seed_key) {
+                        Ok(w) => cached = Some((job.seed_key, w)),
+                        Err(e) => {
+                            error!(thread = tid, "Failed to create RandomX worker: {e}");
+                            let _ = job.done_tx.send(Err(e));
+                            continue;
+                        }
+                    }
+                }
+                let worker = &cached.as_ref().unwrap().1;
+                let mut nonce = job.start_nonce;
+                let mut found = None;
+                let mut err_opt = None;
+                while !job.stop_flag.load(Ordering::Relaxed) {
+                    job.blk.header.nonce = nonce;
+                    match worker.try_hash_header(&job.blk.header) {
+                        Ok(h) => {
+                            job.hashes.fetch_add(1, Ordering::Relaxed);
+                            if h.top_u128() <= job.target {
+                                job.stop_flag.store(true, Ordering::SeqCst);
+                                found = Some(job.blk);
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            err_opt = Some(e);
+                            break;
+                        }
+                    }
+                    nonce = nonce.wrapping_add(job.step);
+                }
+                let _ = match err_opt {
+                    Some(e) => job.done_tx.send(Err(e)),
+                    None => job.done_tx.send(Ok(found)),
+                };
+            }
+        });
+        senders.push(tx);
+    }
+    senders
 }
 
 #[tokio::main]
@@ -168,9 +293,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let miner_address = resolve_miner_address(&args)?;
+    let network: Network = args.network.into();
+    let miner_address = resolve_miner_address(&args, network)?;
+    let num_threads = args.threads.max(1);
     let mut token = loop {
-        match load_rpc_token(&args) {
+        match load_rpc_token(&args, network) {
             Ok(t) => break t,
             Err(e) => {
                 warn!("Waiting for RPC credentials ({e}), retrying in 2s...");
@@ -178,19 +305,21 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    let (mut client, mut rpc_base) = build_rpc_client(&args, &token)?;
+    let (mut client, mut rpc_base) = build_rpc_client(&args, network, &token)?;
     let pow_mode = if args.fast && !args.light {
         PowMode::Fast
     } else {
         PowMode::Light
     };
     let engine = Arc::new(RandomXEngine::new(pow_mode));
+    let worker_txs = spawn_persistent_workers(num_threads, Arc::clone(&engine));
     let mut mined_blocks = 0u64;
 
     info!(
+        network = network.as_str(),
         rpc = %rpc_base,
         unix_socket = ?args.rpc_unix,
-        threads = args.threads,
+        threads = num_threads,
         mode = ?pow_mode,
         "Starting RandomX CPU miner"
     );
@@ -216,9 +345,12 @@ async fn main() -> anyhow::Result<()> {
                 }
             },
             Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                if args.rpc_token.is_some() {
+                    anyhow::bail!("RPC returned 401 Unauthorized for explicit --rpc-token");
+                }
                 warn!("RPC returned 401 Unauthorized; reloading RPC cookie and retrying...");
-                if let Ok(new_tok) = load_rpc_token(&args) {
-                    if let Ok((new_client, new_base)) = build_rpc_client(&args, &new_tok) {
+                if let Ok(new_tok) = load_rpc_token(&args, network) {
+                    if let Ok((new_client, new_base)) = build_rpc_client(&args, network, &new_tok) {
                         token = new_tok;
                         let _ = &token;
                         client = new_client;
@@ -231,6 +363,11 @@ async fn main() -> anyhow::Result<()> {
             Ok(r) => {
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::BAD_REQUEST
+                    && body.contains("invalid miner stealth address")
+                {
+                    anyhow::bail!("node rejected miner address: {body}");
+                }
                 warn!("Template request failed ({status}): {body}, retrying...");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
@@ -286,11 +423,6 @@ async fn main() -> anyhow::Result<()> {
         let start = Instant::now();
         let base_nonce = random_nonce_offset()?;
 
-        // Background watcher aborts stale mining if:
-        // 1. A new chain tip arrives from the network, OR
-        // 2. More fee-eligible transactions enter the mempool than in the current template
-        //    (uses `eligible_mempool_size`, immune to wrong-fee template-thrashing DoS!), OR
-        // 3. 30 seconds elapse (keeps block timestamp fresh for ASERT & MTP-11).
         let watcher_stop = Arc::clone(&stop_flag);
         let watcher_client = client.clone();
         let watcher_rpc = rpc_base.clone();
@@ -305,7 +437,6 @@ async fn main() -> anyhow::Result<()> {
                     break;
                 }
                 if template_created.elapsed() >= Duration::from_secs(MAX_TEMPLATE_AGE_SECS) {
-                    info!("Refreshing block template to keep timestamp fresh");
                     watcher_stop.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -333,52 +464,59 @@ async fn main() -> anyhow::Result<()> {
             }
         });
 
-        let mut handles = Vec::new();
-        let num_threads = args.threads.max(1);
-        for tid in 0..num_threads {
-            let mut blk = template.clone();
-            let eng = Arc::clone(&engine);
-            let flag = Arc::clone(&stop_flag);
-            let hash_counter = Arc::clone(&hashes);
-            let step = num_threads as u64;
-            let start_nonce = base_nonce.wrapping_add(tid as u64);
-
-            handles.push(tokio::task::spawn_blocking(move || {
-                let worker = match eng.try_create_worker(seed_key) {
-                    Ok(w) => w,
-                    Err(e) => {
-                        error!(thread = tid, "Failed to create RandomX worker: {e}");
-                        return None;
-                    }
-                };
-                let mut nonce = start_nonce;
-                while !flag.load(Ordering::Relaxed) {
-                    blk.header.nonce = nonce;
-                    let h = worker.hash_header(&blk.header);
-                    hash_counter.fetch_add(1, Ordering::Relaxed);
-                    if h.top_u128() <= target {
-                        flag.store(true, Ordering::SeqCst);
-                        return Some(blk);
-                    }
-                    nonce = nonce.wrapping_add(step);
-                }
-                None
-            }));
+        let mut done_rxs = Vec::with_capacity(num_threads);
+        let mut dispatch_failed = false;
+        for (tid, tx) in worker_txs.iter().enumerate() {
+            let (done_tx, done_rx) = oneshot::channel();
+            let job = WorkerJob {
+                blk: template.clone(),
+                seed_key,
+                target,
+                start_nonce: base_nonce.wrapping_add(tid as u64),
+                step: num_threads as u64,
+                stop_flag: Arc::clone(&stop_flag),
+                hashes: Arc::clone(&hashes),
+                done_tx,
+            };
+            if tx.send(job).is_err() {
+                error!(thread = tid, "Persistent RandomX worker exited unexpectedly");
+                dispatch_failed = true;
+                stop_flag.store(true, Ordering::SeqCst);
+                break;
+            }
+            done_rxs.push(done_rx);
         }
 
         let mut solved: Option<Block> = None;
-        for h in handles {
-            if let Ok(Some(blk)) = h.await {
-                solved = Some(blk);
+        let mut worker_errors = 0usize;
+        for rx in done_rxs {
+            match rx.await {
+                Ok(Ok(Some(blk))) => solved = Some(blk),
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => {
+                    warn!("RandomX worker returned error: {e}");
+                    worker_errors += 1;
+                }
+                Err(_) => {
+                    error!("RandomX worker channel dropped unexpectedly");
+                    worker_errors += 1;
+                }
             }
         }
         stop_flag.store(true, Ordering::SeqCst);
         watcher.abort();
 
+        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+        let total_hashes = hashes.load(Ordering::Relaxed);
+        let hps = (total_hashes as f64) / elapsed;
+
+        if dispatch_failed || worker_errors == num_threads {
+            warn!("All mining workers encountered errors; backing off 2s before retry...");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+
         if let Some(blk) = solved {
-            let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            let total_hashes = hashes.load(Ordering::Relaxed);
-            let hps = (total_hashes as f64) / elapsed;
             info!(
                 height,
                 nonce = blk.header.nonce,
@@ -386,8 +524,9 @@ async fn main() -> anyhow::Result<()> {
                 "Found valid PoW solution, submitting block"
             );
 
-            // Retry submit once after reloading `.rpc_cookie` on 401 so mined blocks are NEVER lost on node restart!
-            for attempt in 0..2 {
+            // Retry submit up to MAX_SUBMIT_RETRIES on transient network/5xx errors or cookie reload on 401
+            // so solved PoW blocks are NEVER discarded on transient disconnects!
+            for attempt in 0..MAX_SUBMIT_RETRIES {
                 match client
                     .post(format!("{rpc_base}/submit_block"))
                     .json(&blk)
@@ -405,24 +544,36 @@ async fn main() -> anyhow::Result<()> {
                                 "Block accepted by node"
                             );
                         } else {
-                            warn!("Block not accepted into chain: {:?}", parsed.and_then(|p| p.outcome));
+                            warn!("Block not accepted as canonical tip: {:?}", parsed.and_then(|p| p.outcome));
                         }
                         break;
                     }
                     Ok(submit)
-                        if submit.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 =>
+                        if submit.status() == reqwest::StatusCode::UNAUTHORIZED
+                            && args.rpc_token.is_none() =>
                     {
                         warn!("Submit returned 401; reloading RPC cookie and retrying submission...");
-                        if let Ok(new_tok) = load_rpc_token(&args) {
-                            if let Ok((new_client, new_base)) = build_rpc_client(&args, &new_tok) {
+                        if let Ok(new_tok) = load_rpc_token(&args, network) {
+                            if let Ok((new_client, new_base)) =
+                                build_rpc_client(&args, network, &new_tok)
+                            {
                                 token = new_tok;
                                 let _ = &token;
                                 client = new_client;
                                 rpc_base = new_base;
+                                tokio::time::sleep(Duration::from_millis(500)).await;
                                 continue;
                             }
                         }
                         break;
+                    }
+                    Ok(submit) if submit.status().is_server_error() && attempt + 1 < MAX_SUBMIT_RETRIES => {
+                        warn!(
+                            attempt = attempt + 1,
+                            status = %submit.status(),
+                            "Transient 5xx submitting block; retrying..."
+                        );
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                     Ok(submit) => {
                         warn!(
@@ -432,12 +583,26 @@ async fn main() -> anyhow::Result<()> {
                         );
                         break;
                     }
+                    Err(e) if attempt + 1 < MAX_SUBMIT_RETRIES => {
+                        warn!(
+                            attempt = attempt + 1,
+                            "Transient error submitting block ({e}); retrying in 500ms..."
+                        );
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
                     Err(e) => {
-                        warn!("Failed to submit block to node ({e}), continuing...");
+                        error!("Failed to submit block after {MAX_SUBMIT_RETRIES} attempts: {e}");
                         break;
                     }
                 }
             }
+        } else {
+            info!(
+                height,
+                hashes = total_hashes,
+                hashrate_hps = format!("{hps:.1}"),
+                "Refreshing block template"
+            );
         }
     }
 

@@ -201,16 +201,41 @@ impl Network {
             Network::Testnet => crate::constants::TESTNET_MAX_TARGET,
         }
     }
+
+    pub fn default_p2p_port(self) -> u16 {
+        match self {
+            Network::Mainnet => crate::constants::DEFAULT_P2P_PORT,
+            Network::Testnet => crate::constants::TESTNET_P2P_PORT,
+        }
+    }
+
+    pub fn default_rpc_port(self) -> u16 {
+        match self {
+            Network::Mainnet => crate::constants::DEFAULT_RPC_PORT,
+            Network::Testnet => crate::constants::TESTNET_RPC_PORT,
+        }
+    }
+
+    pub fn is_testnet(self) -> bool {
+        matches!(self, Network::Testnet)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Network::Mainnet => "mainnet",
+            Network::Testnet => "testnet",
+        }
+    }
 }
 
 /// Node operating mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeMode {
-    /// Default: stores Mutator Set state, headers, and last 2,048 blocks (prunes old STARK proofs).
+    /// Stores Mutator Set state, headers, and last 2,048 full blocks.
     Pruned,
-    /// Retains ML-KEM-1024 ciphertexts and view tags indefinitely while pruning historical STARK proofs.
+    /// Default: retains full blocks plus ML-KEM-1024 stealth outputs for archival wallet recovery.
     Archival,
-    /// Full node paired with RandomX PoW verification for local miners.
+    /// Pruned full node paired with local mining template serving.
     Miner,
 }
 
@@ -313,11 +338,20 @@ impl Transaction {
         Hash(*hasher.finalize().as_bytes())
     }
 
-    /// Serialized size in bytes (used for 2 MB target / 4 MB max block size rules).
+    /// Canonical witness digest committing every byte of `stark_proof`.
+    pub fn witness_hash(&self) -> Hash {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"SKERV_WITNESS_V1");
+        hasher.update(&(self.stark_proof.len() as u32).to_le_bytes());
+        hasher.update(&self.stark_proof);
+        Hash(*hasher.finalize().as_bytes())
+    }
+
+    /// Serialized wire size in bytes (returns `usize::MAX` on encoding error).
     pub fn serialized_size(&self) -> usize {
         bincode::serde::encode_to_vec(self, bincode::config::standard())
             .map(|v| v.len())
-            .unwrap_or(0)
+            .unwrap_or(usize::MAX)
     }
 
     /// Return a pruned copy with the historical STARK proof stripped while preserving
@@ -351,6 +385,34 @@ pub struct CoinbaseTx {
     pub extra_data: Vec<u8>,
 }
 
+impl CoinbaseTx {
+    /// Deterministic little-endian canonical byte encoding for consensus hashing and sizing
+    /// (independent of serializer varint layout).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(128 + self.extra_data.len());
+        buf.extend_from_slice(&self.height.to_le_bytes());
+        buf.extend_from_slice(&self.reward.to_le_bytes());
+        match &self.output {
+            None => buf.push(0),
+            Some(out) => {
+                buf.push(1);
+                buf.extend_from_slice(&out.commitment.to_bytes());
+                buf.push(out.view_tag);
+                buf.extend_from_slice(&(out.kem_ciphertext.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&out.kem_ciphertext);
+                buf.extend_from_slice(&out.aead_nonce);
+                buf.extend_from_slice(&(out.encrypted_note.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&out.encrypted_note);
+            }
+        }
+        buf.extend_from_slice(&self.owner_pk.to_bytes());
+        buf.extend_from_slice(&self.randomness.to_bytes());
+        buf.extend_from_slice(&(self.extra_data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&self.extra_data);
+        buf
+    }
+}
+
 /// Block header committed by RandomX PoW.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -362,8 +424,10 @@ pub struct BlockHeader {
     pub target: u128,
     /// Uniform fee required for every transaction in this block.
     pub uniform_fee: u64,
-    /// Merkle root of coinbase + transactions.
+    /// Merkle root of coinbase + non-witness transaction IDs.
     pub tx_merkle_root: Hash,
+    /// Merkle root of transaction STARK witness digests (commits every proof byte under PoW).
+    pub witness_merkle_root: Hash,
     /// Mutator Set root after applying this block.
     pub mutator_set_root: Hash,
     /// 256-bit overflow-proof cumulative PoW work up to and including this block.
@@ -373,9 +437,12 @@ pub struct BlockHeader {
 }
 
 impl BlockHeader {
+    /// Exact byte length of `pow_preimage()` (4+8+32+8+16+8+32+32+32+32+8 = 212).
+    pub const PREIMAGE_LEN: usize = 212;
+
     /// Serialize header fields for PoW hashing.
     pub fn pow_preimage(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(196);
+        let mut buf = Vec::with_capacity(Self::PREIMAGE_LEN);
         buf.extend_from_slice(&self.version.to_le_bytes());
         buf.extend_from_slice(&self.height.to_le_bytes());
         buf.extend_from_slice(self.prev_hash.as_bytes());
@@ -383,9 +450,11 @@ impl BlockHeader {
         buf.extend_from_slice(&self.target.to_le_bytes());
         buf.extend_from_slice(&self.uniform_fee.to_le_bytes());
         buf.extend_from_slice(self.tx_merkle_root.as_bytes());
+        buf.extend_from_slice(self.witness_merkle_root.as_bytes());
         buf.extend_from_slice(self.mutator_set_root.as_bytes());
         buf.extend_from_slice(&self.cumulative_work.to_le_bytes());
         buf.extend_from_slice(&self.nonce.to_le_bytes());
+        debug_assert_eq!(buf.len(), Self::PREIMAGE_LEN);
         buf
     }
 
@@ -404,10 +473,9 @@ pub struct Block {
 }
 
 impl Block {
-    /// Compute the transaction Merkle root over coinbase + all transactions.
+    /// Compute the transaction Merkle root over canonical coinbase + all transaction IDs.
     pub fn compute_tx_merkle_root(coinbase: &CoinbaseTx, txs: &[Transaction]) -> Hash {
-        let cb_bytes = bincode::serde::encode_to_vec(coinbase, bincode::config::standard())
-            .unwrap_or_default();
+        let cb_bytes = coinbase.canonical_bytes();
         let mut leaves = Vec::with_capacity(1 + txs.len());
         leaves.push(Hash::blake3_domain(b"SKERV_COINBASE_V1", &cb_bytes));
         for tx in txs {
@@ -416,11 +484,32 @@ impl Block {
         merkle_root(&leaves)
     }
 
-    /// Serialized block size in bytes.
+    /// Compute the witness Merkle root committing every byte of every transaction's `stark_proof`.
+    pub fn compute_witness_merkle_root(txs: &[Transaction]) -> Hash {
+        if txs.is_empty() {
+            return Hash::ZERO;
+        }
+        let leaves: Vec<Hash> = txs.iter().map(|tx| tx.witness_hash()).collect();
+        merkle_root(&leaves)
+    }
+
+    /// Deterministic witness-independent block weight used to compute the next block's
+    /// `uniform_fee`. Immune to STARK proof length randomness, varint malleability, and pruning.
+    pub fn consensus_weight_bytes(&self) -> usize {
+        BlockHeader::PREIMAGE_LEN
+            .saturating_add(self.coinbase.canonical_bytes().len())
+            .saturating_add(
+                self.transactions
+                    .len()
+                    .saturating_mul(crate::constants::CONSENSUS_TX_WEIGHT_BYTES),
+            )
+    }
+
+    /// Serialized wire block size in bytes (returns `usize::MAX` on encoding error).
     pub fn serialized_size(&self) -> usize {
         bincode::serde::encode_to_vec(self, bincode::config::standard())
             .map(|v| v.len())
-            .unwrap_or(0)
+            .unwrap_or(usize::MAX)
     }
 
     /// Strip STARK proofs from all transactions for archival storage while retaining

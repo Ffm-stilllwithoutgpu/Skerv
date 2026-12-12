@@ -24,7 +24,9 @@ audit:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     - apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar
-    - curl -sL https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz | tar -xz
+    - curl -fsSL -o cargo-audit.tgz https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz
+    - echo "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811  cargo-audit.tgz" | sha256sum -c -
+    - tar -xzf cargo-audit.tgz
     - ./cargo-audit-x86_64-unknown-linux-musl-v0.23.0/cargo-audit audit -f Cargo.lock
 
 build-linux:
@@ -34,9 +36,22 @@ build-linux:
     - if: '$CI_COMMIT_TAG =~ /^v/'
     - if: '$CI_PIPELINE_SOURCE == "web"'
   script:
-    - apt-get update && apt-get install -y --no-install-recommends cmake g++
-    - export RUSTFLAGS="--remap-path-prefix=${CI_PROJECT_DIR}=/skerv --remap-path-prefix=${CARGO_HOME:-/usr/local/cargo}=/cargo --remap-path-prefix=/tmp=/tmp"
-    - cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+    - apt-get update && apt-get install -y --no-install-recommends cmake g++ binutils
+    - |
+      CARGO_DIR="${CARGO_HOME:-/usr/local/cargo}"
+      SEP=$'\x1f'
+      export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=${HOME}=/build${SEP}--remap-path-prefix=${CARGO_DIR}=/cargo${SEP}--remap-path-prefix=${CI_PROJECT_DIR}=/skerv${SEP}-C${SEP}force-frame-pointers=no"
+      export CFLAGS="-ffile-prefix-map=${CI_PROJECT_DIR}=/skerv -ffile-prefix-map=${CARGO_DIR}=/cargo -ffile-prefix-map=${HOME}=/build"
+      export CXXFLAGS="${CFLAGS}"
+      cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+      for bin in target/x86_64-unknown-linux-gnu/release/skrvd \
+                 target/x86_64-unknown-linux-gnu/release/skrv-miner \
+                 target/x86_64-unknown-linux-gnu/release/skrv-cli; do
+        if strings -a "$bin" | grep -F -e "$CI_PROJECT_DIR" >/dev/null; then
+          echo "Host path leak detected in $bin"
+          exit 1
+        fi
+      done
     - mkdir -p dist-linux
     - cp target/x86_64-unknown-linux-gnu/release/skrvd dist-linux/skrvd-linux-x86_64
     - cp target/x86_64-unknown-linux-gnu/release/skrv-miner dist-linux/skrv-miner-linux-x86_64
@@ -71,8 +86,32 @@ build-windows:
       }
       rustc --version
       cargo --version
-      $env:RUSTFLAGS = "--remap-path-prefix=$env:CI_PROJECT_DIR=/skerv --remap-path-prefix=$env:CARGO_HOME=/cargo"
+      $workspaceDir = (Get-Location).Path
+      $sep = [char]0x1f
+      $flags = @(
+        "--remap-path-prefix=$env:USERPROFILE=/build",
+        "--remap-path-prefix=$env:TEMP=/tmp",
+        "--remap-path-prefix=$env:CARGO_HOME=/cargo",
+        "--remap-path-prefix=$workspaceDir=/skerv",
+        "-C",
+        "force-frame-pointers=no"
+      )
+      $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
       cargo build --release --locked --target x86_64-pc-windows-msvc --bins
+      $needles = @($env:USERPROFILE, $workspaceDir, "\$env:USERNAME\")
+      foreach ($bin in @(
+        "target\x86_64-pc-windows-msvc\release\skrvd.exe",
+        "target\x86_64-pc-windows-msvc\release\skrv-miner.exe",
+        "target\x86_64-pc-windows-msvc\release\skrv-cli.exe"
+      )) {
+        $fullBin = Join-Path $workspaceDir $bin
+        $raw = [System.IO.File]::ReadAllText($fullBin, [System.Text.Encoding]::ASCII)
+        foreach ($needle in $needles) {
+          if ($needle -and $raw.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw "Host path leak '$needle' detected in $bin"
+          }
+        }
+      }
       New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
       Copy-Item target\x86_64-pc-windows-msvc\release\skrvd.exe dist-windows\skrvd.exe
       Copy-Item target\x86_64-pc-windows-msvc\release\skrv-miner.exe dist-windows\skrv-miner.exe
@@ -111,14 +150,19 @@ publish-release:
       done
     - |
       PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/skerv/${CI_COMMIT_TAG}"
-      release-cli create \
-        --name "Skerv ${CI_COMMIT_TAG}" \
-        --tag-name "${CI_COMMIT_TAG}" \
-        --description "Prebuilt CLI binaries for Windows (x86_64) and Linux (x86_64). Verify downloads against SHA256SUMS.txt." \
-        --assets-link "{\"name\":\"skrvd.exe\",\"url\":\"${PKG_URL}/skrvd.exe\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"skrv-miner.exe\",\"url\":\"${PKG_URL}/skrv-miner.exe\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"skrv-cli.exe\",\"url\":\"${PKG_URL}/skrv-cli.exe\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"skrvd-linux-x86_64\",\"url\":\"${PKG_URL}/skrvd-linux-x86_64\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"skrv-miner-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-miner-linux-x86_64\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"skrv-cli-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-cli-linux-x86_64\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${PKG_URL}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
+      REL_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}"
+      if curl --silent --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "${REL_URL}" >/dev/null 2>&1; then
+        echo "Release ${CI_COMMIT_TAG} already exists; generic package assets refreshed."
+      else
+        release-cli create \
+          --name "Skerv ${CI_COMMIT_TAG}" \
+          --tag-name "${CI_COMMIT_TAG}" \
+          --description "Prebuilt CLI binaries for Windows (x86_64) and Linux (x86_64). Verify downloads against SHA256SUMS.txt." \
+          --assets-link "{\"name\":\"skrvd.exe\",\"url\":\"${PKG_URL}/skrvd.exe\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"skrv-miner.exe\",\"url\":\"${PKG_URL}/skrv-miner.exe\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"skrv-cli.exe\",\"url\":\"${PKG_URL}/skrv-cli.exe\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"skrvd-linux-x86_64\",\"url\":\"${PKG_URL}/skrvd-linux-x86_64\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"skrv-miner-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-miner-linux-x86_64\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"skrv-cli-linux-x86_64\",\"url\":\"${PKG_URL}/skrv-cli-linux-x86_64\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${PKG_URL}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
+      fi

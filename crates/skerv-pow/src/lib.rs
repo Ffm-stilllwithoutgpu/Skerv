@@ -6,11 +6,20 @@
 
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use skerv_core::{BlockHeader, Hash, Network, RANDOMX_EPOCH_BLOCKS, RANDOMX_EPOCH_LAG};
-use std::cell::RefCell;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, RwLock,
 };
+
+const MAX_POOLED_VMS_PER_EPOCH: usize = 8;
+
+/// Wrapper allowing idle `RandomXVM` instances to be pooled inside their owning `EpochState`
+/// under a `Mutex` so evicting an epoch immediately releases all VM/cache/dataset memory.
+struct PooledVm(RandomXVM);
+
+// SAFETY: Upstream RandomX `randomx_vm` owns only heap state (scratchpad + registers + immutable
+// cache/dataset pointers) and uses no thread-local state; exclusive access is enforced by `Mutex`.
+unsafe impl Send for PooledVm {}
 
 /// Compute the seed block height for a given block height:
 /// - Epoch switches every 2,048 blocks with a 64-block lag.
@@ -43,6 +52,7 @@ struct EpochState {
     cache: Option<RandomXCache>,
     dataset: Option<RandomXDataset>,
     last_used: AtomicU64,
+    vm_pool: Mutex<Vec<PooledVm>>,
 }
 
 // SAFETY: Upstream RandomX C++ guarantees that an initialized `randomx_cache` and
@@ -58,22 +68,23 @@ pub struct RandomXWorker {
 }
 
 impl RandomXWorker {
-    pub fn hash_header(&self, header: &BlockHeader) -> Hash {
+    pub fn try_hash_header(&self, header: &BlockHeader) -> Result<Hash, String> {
         let preimage = header.pow_preimage();
-        match self.vm.calculate_hash(&preimage) {
-            Ok(digest) if digest.len() >= 32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&digest[..32]);
-                Hash(arr)
-            }
-            _ => Hash([0xFF; 32]),
+        let digest = self
+            .vm
+            .calculate_hash(&preimage)
+            .map_err(|e| format!("RandomX hash failed: {e}"))?;
+        if digest.len() < 32 {
+            return Err("RandomX returned truncated digest".into());
         }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&digest[..32]);
+        Ok(Hash(arr))
     }
-}
 
-thread_local! {
-    /// Thread-local pooled verification VM to avoid per-hash JIT recompilation DoS.
-    static TLS_VERIFY_VM: RefCell<Option<(Hash, PowMode, RandomXWorker)>> = const { RefCell::new(None) };
+    pub fn hash_header(&self, header: &BlockHeader) -> Hash {
+        self.try_hash_header(header).unwrap_or(Hash([0xFF; 32]))
+    }
 }
 
 /// Thread-safe upstream C++ RandomX PoW engine with true 2-epoch LRU caching,
@@ -129,18 +140,23 @@ impl RandomXEngine {
             }
         }
 
-        // Prefer FLAG_SECURE on W^X-enforced kernels; fallback gracefully if unsupported
-        let mut flags = RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_SECURE;
+        // In Fast mode (1-epoch budget), evict the previous 2.1 GiB dataset BEFORE allocating
+        // the next one so peak RAM stays ~2.35 GiB instead of doubling to ~4.7 GiB at epoch switch.
+        if self.max_cached_epochs == 1 {
+            let mut guard = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+        }
+
+        // Use recommended flags (JIT where supported) with real fallback to interpreted mode if
+        // W^X kernel policy blocks JIT allocation.
+        let mut flags = RandomXFlag::get_recommended_flags();
         if self.mode == PowMode::Fast {
             flags |= RandomXFlag::FLAG_FULL_MEM;
         }
         let cache = match RandomXCache::new(flags, seed_key.as_bytes()) {
             Ok(c) => c,
             Err(_) => {
-                flags = RandomXFlag::get_recommended_flags();
-                if self.mode == PowMode::Fast {
-                    flags |= RandomXFlag::FLAG_FULL_MEM;
-                }
+                flags.remove(RandomXFlag::FLAG_JIT);
                 RandomXCache::new(flags, seed_key.as_bytes())
                     .map_err(|e| format!("failed to allocate RandomX cache: {e}"))?
             }
@@ -161,6 +177,7 @@ impl RandomXEngine {
             cache: cache_opt,
             dataset: dataset_opt,
             last_used: AtomicU64::new(self.next_tick()),
+            vm_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_VMS_PER_EPOCH)),
         });
 
         let mut guard = self.epochs.write().unwrap_or_else(|e| e.into_inner());
@@ -199,33 +216,56 @@ impl RandomXEngine {
             .expect("failed to initialize RandomX worker")
     }
 
-    /// Compute the 32-byte RandomX PoW hash for a block header using a pooled per-thread VM.
+    /// Fallibly compute the 32-byte RandomX PoW hash using an epoch-owned bounded VM pool
+    /// (zero TLS pinning of evicted epochs; surfaces OOM/VM errors instead of silent sentinel hash).
+    pub fn try_hash_header(&self, header: &BlockHeader, seed_key: Hash) -> Result<Hash, String> {
+        let ep = self.try_get_or_init_epoch(seed_key)?;
+        let pooled = {
+            let mut pool = ep.vm_pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.pop()
+        };
+        let vm = match pooled {
+            Some(v) => v,
+            None => PooledVm(
+                RandomXVM::new(ep.flags, ep.cache.clone(), ep.dataset.clone())
+                    .map_err(|e| format!("failed to initialize RandomX VM: {e}"))?,
+            ),
+        };
+        let preimage = header.pow_preimage();
+        let res = vm
+            .0
+            .calculate_hash(&preimage)
+            .map_err(|e| format!("RandomX hash failed: {e}"));
+        {
+            let mut pool = ep.vm_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_POOLED_VMS_PER_EPOCH {
+                pool.push(vm);
+            }
+        }
+        let digest = res?;
+        if digest.len() < 32 {
+            return Err("RandomX returned truncated digest".into());
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&digest[..32]);
+        Ok(Hash(arr))
+    }
+
+    /// Fallibly check if `header` satisfies its own `target` under `seed_key`.
+    pub fn try_verify_header(&self, header: &BlockHeader, seed_key: Hash) -> Result<bool, String> {
+        let pow_hash = self.try_hash_header(header, seed_key)?;
+        Ok(pow_hash.top_u128() <= header.target)
+    }
+
+    /// Compute the 32-byte RandomX PoW hash for a block header using the epoch-owned VM pool.
     pub fn hash_header(&self, header: &BlockHeader, seed_key: Hash) -> Hash {
-        let mode = self.mode;
-        TLS_VERIFY_VM.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            let needs_init = match slot.as_ref() {
-                Some((k, m, _)) => *k != seed_key || *m != mode,
-                None => true,
-            };
-            if needs_init {
-                match self.try_create_worker(seed_key) {
-                    Ok(w) => *slot = Some((seed_key, mode, w)),
-                    Err(_) => return Hash([0xFF; 32]),
-                }
-            }
-            if let Some((_, _, ref w)) = *slot {
-                w.hash_header(header)
-            } else {
-                Hash([0xFF; 32])
-            }
-        })
+        self.try_hash_header(header, seed_key)
+            .unwrap_or(Hash([0xFF; 32]))
     }
 
     /// Check if `header` satisfies its own `target` under `seed_key`.
     pub fn verify_header(&self, header: &BlockHeader, seed_key: Hash) -> bool {
-        let pow_hash = self.hash_header(header, seed_key);
-        pow_hash.top_u128() <= header.target
+        self.try_verify_header(header, seed_key).unwrap_or(false)
     }
 
     /// Return the number of currently resident RandomX epochs (for testing/telemetry).

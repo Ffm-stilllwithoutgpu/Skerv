@@ -63,6 +63,7 @@ pub fn genesis_block(network: Network) -> Block {
         target,
         uniform_fee: FEE_FLOOR,
         tx_merkle_root,
+        witness_merkle_root: Hash::ZERO,
         mutator_set_root: empty_mutator_set_root(),
         cumulative_work: U256::from_u128(target_to_work(target)),
         nonce: 0,

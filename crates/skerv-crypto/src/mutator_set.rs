@@ -31,6 +31,10 @@ pub enum MutatorSetError {
     ExpiredAnchorRoot { root: ZkDigest, height: u64 },
     #[error("commitment tree Depth-31 capacity reached")]
     TreeFull,
+    #[error("invalid non-canonical note commitment")]
+    NonCanonicalCommitment,
+    #[error("corrupted frontier state")]
+    CorruptedFrontier,
     #[error("OS CSPRNG failure")]
     RngFailed,
 }
@@ -83,35 +87,84 @@ impl AoclFrontier {
         self.cached_root
     }
 
-    /// Append a canonical 40-byte Tip5 note commitment in O(31) time and O(1) memory,
-    /// returning its 0-based leaf index.
-    pub fn append(&mut self, commitment: ZkDigest) -> u64 {
+    /// Fallible O(31)-time, O(1)-RAM append rejecting tree overflow, corrupted frontiers,
+    /// and non-canonical Goldilocks digests without panicking.
+    pub fn try_append(&mut self, commitment: ZkDigest) -> Result<u64, MutatorSetError> {
+        let (idx, _) = self.try_append_updating_witnesses(commitment, &mut [], false)?;
+        Ok(idx)
+    }
+
+    /// Append a canonical 40-byte Tip5 commitment while updating all tracked Depth-31
+    /// authentication paths in O(1) per tracked note (eliminating full-tree rebuilds).
+    /// When `track_this_leaf` is true, also returns the initial 31-element `AoclAuthPath`
+    /// for the newly appended leaf.
+    pub fn try_append_updating_witnesses(
+        &mut self,
+        commitment: ZkDigest,
+        tracked: &mut [(u64, AoclAuthPath)],
+        track_this_leaf: bool,
+    ) -> Result<(u64, Option<AoclAuthPath>), MutatorSetError> {
+        let depth = AOCL_TREE_DEPTH as usize;
+        if self.frontier.len() != depth {
+            return Err(MutatorSetError::CorruptedFrontier);
+        }
         let max_leaves = 1u64 << AOCL_TREE_DEPTH;
-        assert!(
-            self.leaf_count < max_leaves,
-            "commitment tree Depth-31 capacity reached"
-        );
+        if self.leaf_count >= max_leaves {
+            return Err(MutatorSetError::TreeFull);
+        }
+        let mut cur = zk_to_digest(&commitment).ok_or(MutatorSetError::NonCanonicalCommitment)?;
         let leaf_index = self.leaf_count;
-        self.leaf_count = self.leaf_count.saturating_add(1);
-
         let zeros = empty_subtree_roots();
-        let mut cur = zk_to_digest(&commitment)
-            .unwrap_or_else(|| bytes40_to_canonical_digest(&commitment.to_bytes()));
-        let mut idx = leaf_index;
 
-        for level in 0..(AOCL_TREE_DEPTH as usize) {
+        let new_path = if track_this_leaf {
+            let mut path = Vec::with_capacity(depth);
+            for level in 0..depth {
+                if ((leaf_index >> level) & 1) == 1 {
+                    path.push(self.frontier[level]);
+                } else {
+                    path.push(digest_to_zk(zeros[level]));
+                }
+            }
+            Some(path)
+        } else {
+            None
+        };
+
+        let mut level_nodes = [Digest::default(); AOCL_TREE_DEPTH as usize];
+        let mut idx = leaf_index;
+        for level in 0..depth {
+            level_nodes[level] = cur;
             if (idx & 1) == 0 {
                 self.frontier[level] = digest_to_zk(cur);
                 cur = zk_merkle_merge(cur, zeros[level]);
             } else {
-                let left = zk_to_digest(&self.frontier[level]).unwrap_or(zeros[level]);
+                let left = zk_to_digest(&self.frontier[level])
+                    .ok_or(MutatorSetError::CorruptedFrontier)?;
                 cur = zk_merkle_merge(left, cur);
             }
             idx >>= 1;
         }
 
+        for (old_idx, old_path) in tracked.iter_mut() {
+            if *old_idx < leaf_index && old_path.len() == depth {
+                let diff = *old_idx ^ leaf_index;
+                let h = (63 - diff.leading_zeros()) as usize;
+                if h < depth {
+                    old_path[h] = digest_to_zk(level_nodes[h]);
+                }
+            }
+        }
+
+        self.leaf_count = self.leaf_count.saturating_add(1);
         self.cached_root = digest_to_zk(cur);
-        leaf_index
+        Ok((leaf_index, new_path))
+    }
+
+    /// Append a canonical 40-byte Tip5 note commitment in O(31) time and O(1) memory,
+    /// returning its 0-based leaf index.
+    pub fn append(&mut self, commitment: ZkDigest) -> u64 {
+        self.try_append(commitment)
+            .expect("commitment tree Depth-31 capacity or canonical invariant violated")
     }
 }
 
@@ -338,6 +391,11 @@ impl MutatorSet {
     }
 
     /// Add a new note commitment to the Depth-31 frontier and return its leaf index.
+    pub fn try_add_commitment(&mut self, commitment: ZkDigest) -> Result<u64, MutatorSetError> {
+        self.aocl.try_append(commitment)
+    }
+
+    /// Add a new note commitment to the Depth-31 frontier and return its leaf index.
     pub fn add_commitment(&mut self, commitment: ZkDigest) -> u64 {
         self.aocl.append(commitment)
     }
@@ -492,5 +550,34 @@ mod tests {
         let rr0 = NullifierAcc::build_real_removal_record(&commit, 0, &sk);
         let rr1 = NullifierAcc::build_real_removal_record(&commit, 1, &sk);
         assert_ne!(rr0.nullifier_commitment, rr1.nullifier_commitment);
+    }
+
+    #[test]
+    fn test_incremental_witness_updates_match_full_local_tree() {
+        let mut frontier = AoclFrontier::new();
+        let mut local = LocalAoclTree::new();
+        let mut tracked: Vec<(u64, AoclAuthPath)> = Vec::new();
+
+        for i in 0u64..75 {
+            let mut raw = [0u8; 40];
+            raw[..8].copy_from_slice(&i.to_le_bytes());
+            raw[8] = 0x5C;
+            let commit = bytes40_to_canonical_zk(&raw);
+            let track = i % 3 == 0 || i == 1 || i == 74;
+            let (idx_f, path_opt) = frontier
+                .try_append_updating_witnesses(commit, &mut tracked, track)
+                .unwrap();
+            let idx_l = local.append(commit);
+            assert_eq!(idx_f, idx_l);
+            if let Some(p) = path_opt {
+                tracked.push((idx_f, p));
+            }
+            assert_eq!(frontier.root(), local.root());
+        }
+
+        for (idx, inc_path) in &tracked {
+            let expected = local.auth_path(*idx).expect("local path");
+            assert_eq!(inc_path, &expected, "mismatch at leaf {idx}");
+        }
     }
 }

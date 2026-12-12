@@ -108,6 +108,7 @@ pub fn compute_next_target(
         }
     }
 
+    let max_target = max_target.max(MIN_TARGET);
     next_target.clamp(MIN_TARGET, max_target)
 }
 

@@ -15,7 +15,7 @@ use skerv_core::{
     PRUNED_RETAIN_BLOCKS, U256,
 };
 use skerv_crypto::MutatorSet;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use thiserror::Error;
 
@@ -35,11 +35,28 @@ const BLOCK_NULLIFIERS_TABLE: TableDefinition<u64, &[u8]> =
 const SIDE_BLOCKS_TABLE: TableDefinition<&[u8], u64> = TableDefinition::new("side_blocks");
 const META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 
-/// Hard upper bound on non-canonical side blocks retained on disk (anti-disk-exhaustion DoS).
-pub const MAX_STORED_SIDE_BLOCKS: usize = 256;
+/// Hard upper bound on non-canonical side blocks retained on disk (matches `DEFAULT_MAX_REORG_DEPTH`).
+pub const MAX_STORED_SIDE_BLOCKS: usize = 2_048;
 
 /// Persistent `redb` schema version stored in `META_TABLE["schema_version"]` for safe future compatibility.
-pub const DB_SCHEMA_VERSION: u32 = 2;
+pub const DB_SCHEMA_VERSION: u32 = 3;
+
+fn encode_node_mode(mode: NodeMode) -> u8 {
+    match mode {
+        NodeMode::Pruned => 0,
+        NodeMode::Archival => 1,
+        NodeMode::Miner => 2,
+    }
+}
+
+fn decode_node_mode(b: u8) -> Option<NodeMode> {
+    match b {
+        0 => Some(NodeMode::Pruned),
+        1 => Some(NodeMode::Archival),
+        2 => Some(NodeMode::Miner),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -123,6 +140,22 @@ impl ChainStore {
                 None => {
                     let v_bytes = DB_SCHEMA_VERSION.to_le_bytes();
                     meta.insert("schema_version", v_bytes.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
+            let existing_mode = meta
+                .get("node_mode")
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .and_then(|g| g.value().first().copied().and_then(decode_node_mode));
+            match existing_mode {
+                Some(prev) if prev != NodeMode::Archival && mode == NodeMode::Archival => {
+                    return Err(StorageError::Db(
+                        "cannot switch a previously pruned/miner database to archival mode without resyncing from genesis".into(),
+                    ));
+                }
+                _ => {
+                    let m_byte = [encode_node_mode(mode)];
+                    meta.insert("node_mode", m_byte.as_slice())
                         .map_err(|e| StorageError::Db(e.to_string()))?;
                 }
             }
@@ -399,11 +432,16 @@ impl ChainStore {
                 .open_table(SIDE_BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
 
-            // Cap stored side blocks to limit disk growth while protecting ancestors of
-            // active competing branches: evict leaf side blocks with lowest cumulative work first.
+            // Cap stored side blocks to limit disk growth while protecting the full ancestor
+            // chain of the highest-work competing fork so deep reorgs up to 2,048 blocks succeed.
             let mut existing: Vec<([u8; 32], u64, U256)> = Vec::new();
+            let mut parent_map: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
             let mut referenced_parents: HashSet<[u8; 32]> = HashSet::new();
             referenced_parents.insert(block.header.prev_hash.0);
+            parent_map.insert(hash.0, block.header.prev_hash.0);
+            let mut best_tip_hash = hash.0;
+            let mut best_tip_work = block.header.cumulative_work;
+
             for item in side_tbl.iter().map_err(|e| StorageError::Db(e.to_string()))? {
                 let (k, v) = item.map_err(|e| StorageError::Db(e.to_string()))?;
                 if let Ok(arr) = <[u8; 32]>::try_from(k.value()) {
@@ -413,16 +451,38 @@ impl ChainStore {
                         .and_then(|g| decode::<BlockHeader>(g.value()).ok())
                         .map(|hdr| {
                             referenced_parents.insert(hdr.prev_hash.0);
+                            parent_map.insert(arr, hdr.prev_hash.0);
                             hdr.cumulative_work
                         })
                         .unwrap_or(U256::ZERO);
+                    if work > best_tip_work {
+                        best_tip_work = work;
+                        best_tip_hash = arr;
+                    }
                     existing.push((arr, v.value(), work));
                 }
             }
             if existing.len() >= MAX_STORED_SIDE_BLOCKS {
-                // Sort leaves (is_parent == false) before parents, then lowest cumulative work first.
+                let mut best_branch: HashSet<[u8; 32]> = HashSet::new();
+                let mut cur = best_tip_hash;
+                for _ in 0..=MAX_STORED_SIDE_BLOCKS {
+                    if !best_branch.insert(cur) {
+                        break;
+                    }
+                    if let Some(&prev) = parent_map.get(&cur) {
+                        cur = prev;
+                    } else {
+                        break;
+                    }
+                }
+                // Evict non-best-branch leaves with lowest cumulative work first.
                 existing.sort_by_key(|(h, height, work)| {
-                    (referenced_parents.contains(h), *work, *height)
+                    (
+                        best_branch.contains(h),
+                        referenced_parents.contains(h),
+                        *work,
+                        *height,
+                    )
                 });
                 let to_evict = existing.len() + 1 - MAX_STORED_SIDE_BLOCKS;
                 for (ev_hash, ev_height, _) in existing.into_iter().take(to_evict) {
@@ -510,8 +570,21 @@ impl ChainStore {
                 .open_table(META_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
 
-            // 1. Roll back all nullifiers from the orphaned canonical blocks (ancestor+1 ..= old_tip)
+            let mut side_tbl = write_txn
+                .open_table(SIDE_BLOCKS_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            // 1. Roll back nullifiers, snapshots, and archival records for orphaned canonical blocks
+            // and move orphaned block hashes into SIDE_BLOCKS_TABLE so stale eviction cleans them up.
+            let mut orphaned_hashes: Vec<([u8; 32], u64)> = Vec::new();
             for orphan_h in (ancestor_height + 1)..=old_tip_height {
+                if let Some(old_h) = height_idx
+                    .get(orphan_h)
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .and_then(|g| <[u8; 32]>::try_from(g.value()).ok())
+                {
+                    orphaned_hashes.push((old_h, orphan_h));
+                }
                 let maybe_bytes = blk_nf_tbl
                     .remove(orphan_h)
                     .map_err(|e| StorageError::Db(e.to_string()))?
@@ -523,19 +596,19 @@ impl ChainStore {
                         let _ = nf_tbl.remove(nf_bytes.as_slice());
                     }
                 }
+                let _ = arch_tbl.remove(orphan_h);
+            }
+            for (old_h, orphan_h) in orphaned_hashes {
+                let _ = snaps.remove(old_h.as_slice());
+                let _ = side_tbl.insert(old_h.as_slice(), orphan_h);
             }
 
             // 2. Remove stale heights if the heavier fork has fewer blocks than the old tip
             if old_tip_height > new_tip_height {
                 for stale_h in (new_tip_height + 1)..=old_tip_height {
                     let _ = height_idx.remove(stale_h);
-                    let _ = arch_tbl.remove(stale_h);
                 }
             }
-
-            let mut side_tbl = write_txn
-                .open_table(SIDE_BLOCKS_TABLE)
-                .map_err(|e| StorageError::Db(e.to_string()))?;
 
             // 3. Apply all blocks, snapshots, nullifiers, and archival records of the winning fork
             for ((block, snap), archived) in branch_blocks
@@ -602,6 +675,34 @@ impl ChainStore {
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             meta.insert("fee_ring", fee_bytes.as_slice())
                 .map_err(|e| StorageError::Db(e.to_string()))?;
+
+            // Run atomic watermark pruning after reorg as well so disk stays bounded
+            if new_tip_height > PRUNED_RETAIN_BLOCKS + 1 {
+                let target_prune = new_tip_height - PRUNED_RETAIN_BLOCKS - 1;
+                let last_pruned = meta
+                    .get("last_pruned_height")
+                    .map_err(|e| StorageError::Db(e.to_string()))?
+                    .and_then(|g| g.value().try_into().ok().map(u64::from_le_bytes))
+                    .unwrap_or(0);
+                for ph in (last_pruned + 1)..=target_prune {
+                    let ph_hash_opt: Option<[u8; 32]> = height_idx
+                        .get(ph)
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        .and_then(|g| g.value().try_into().ok());
+                    if let Some(ph_hash) = ph_hash_opt {
+                        if self.mode != NodeMode::Archival {
+                            let _ = blocks.remove(ph_hash.as_slice());
+                        }
+                        let _ = snaps.remove(ph_hash.as_slice());
+                    }
+                    let _ = blk_nf_tbl.remove(ph);
+                }
+                if target_prune > last_pruned {
+                    let p_bytes = target_prune.to_le_bytes();
+                    meta.insert("last_pruned_height", p_bytes.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                }
+            }
         }
         write_txn
             .commit()
@@ -610,40 +711,48 @@ impl ChainStore {
     }
 
     pub fn prune_block_stark_proofs(&self, height: u64) -> Result<(), StorageError> {
-        let Some(hash) = self.get_hash_by_height(height)? else {
-            return Ok(());
-        };
-        let Some(block) = self.get_block(&hash)? else {
-            return Ok(());
-        };
-
         let write_txn = self
             .db
             .begin_write()
             .map_err(|e| StorageError::Db(e.to_string()))?;
         {
+            let height_idx = write_txn
+                .open_table(HEIGHT_INDEX_TABLE)
+                .map_err(|e| StorageError::Db(e.to_string()))?;
+            let hash_opt: Option<[u8; 32]> = height_idx
+                .get(height)
+                .map_err(|e| StorageError::Db(e.to_string()))?
+                .and_then(|g| g.value().try_into().ok());
+            let Some(hash_bytes) = hash_opt else {
+                return Ok(());
+            };
             let mut blocks = write_txn
                 .open_table(BLOCKS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
             match self.mode {
                 NodeMode::Archival => {
-                    let pruned = block.pruned_for_archive();
-                    let bytes = encode(&pruned)?;
-                    blocks
-                        .insert(hash.as_bytes().as_slice(), bytes.as_slice())
-                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                    let blk_opt = blocks
+                        .get(hash_bytes.as_slice())
+                        .map_err(|e| StorageError::Db(e.to_string()))?
+                        .map(|g| decode::<Block>(g.value()))
+                        .transpose()?;
+                    if let Some(block) = blk_opt {
+                        let pruned = block.pruned_for_archive();
+                        let bytes = encode(&pruned)?;
+                        blocks
+                            .insert(hash_bytes.as_slice(), bytes.as_slice())
+                            .map_err(|e| StorageError::Db(e.to_string()))?;
+                    }
                 }
                 NodeMode::Pruned | NodeMode::Miner => {
-                    blocks
-                        .remove(hash.as_bytes().as_slice())
-                        .map_err(|e| StorageError::Db(e.to_string()))?;
+                    let _ = blocks.remove(hash_bytes.as_slice());
                 }
             }
 
             let mut snaps = write_txn
                 .open_table(STATE_SNAPSHOTS_TABLE)
                 .map_err(|e| StorageError::Db(e.to_string()))?;
-            let _ = snaps.remove(hash.as_bytes().as_slice());
+            let _ = snaps.remove(hash_bytes.as_slice());
 
             let mut blk_nf_tbl = write_txn
                 .open_table(BLOCK_NULLIFIERS_TABLE)

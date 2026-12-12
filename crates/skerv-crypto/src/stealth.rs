@@ -23,9 +23,9 @@ use ml_kem::{
 };
 use serde::{Deserialize, Serialize};
 use sha3::{Digest as Sha3Digest, Sha3_512};
-use skerv_core::{Hash, StealthOutputData, ZkDigest};
+use skerv_core::{Hash, StealthOutputData, ZkDigest, EXACT_MAX_SUPPLY};
 use thiserror::Error;
-use triton_vm::prelude::Digest;
+use triton_vm::prelude::{BFieldElement, Digest};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// NIST Level 5 ML-KEM-1024 encapsulation key byte length (FIPS 203).
@@ -52,6 +52,8 @@ pub enum StealthError {
     EncryptionFailed,
     #[error("note AEAD decryption failed")]
     DecryptionFailed,
+    #[error("note amount or unlock height out of canonical bounds")]
+    InvalidNoteBounds,
     #[error("randomness generation failed")]
     RngFailed,
 }
@@ -217,22 +219,38 @@ pub struct StealthAddress {
 }
 
 impl StealthAddress {
-    /// Encode as a Base58 `skrv1...` string with an 8-byte checksum (`BLAKE3 || SHA3`).
+    /// Encode as a Base58 mainnet `skrv1...` string with an 8-byte checksum (`BLAKE3 || SHA3`).
     pub fn encode(&self) -> String {
+        self.encode_for_network(false)
+    }
+
+    /// Encode as Base58 with network-specific prefix (`skrv1...` mainnet, `skrvt1...` testnet).
+    pub fn encode_for_network(&self, is_testnet: bool) -> String {
+        let prefix = if is_testnet { "skrvt1" } else { "skrv1" };
         let mut payload = Vec::with_capacity(MLKEM1024_EK_LEN + ZkDigest::BYTES + 8);
         payload.extend_from_slice(&self.kem_ek_bytes);
         payload.extend_from_slice(&self.spend_root_hash.to_bytes());
         let chk = address_checksum(&payload);
         payload.extend_from_slice(&chk);
-        format!("skrv1{}", bs58::encode(&payload).into_string())
+        format!("{prefix}{}", bs58::encode(&payload).into_string())
     }
 
-    /// Decode a Base58 `skrv1...` address and verify its 8-byte checksum and canonical spend root.
+    /// Decode a Base58 mainnet `skrv1...` address and verify checksum, canonical spend root,
+    /// and FIPS 203 ML-KEM-1024 encapsulation key modulus bounds.
     pub fn decode(s: &str) -> Result<Self, StealthError> {
+        Self::decode_for_network(s, false)
+    }
+
+    /// Decode a Base58 network-scoped address (`skrv1...` mainnet, `skrvt1...` testnet).
+    pub fn decode_for_network(s: &str, is_testnet: bool) -> Result<Self, StealthError> {
+        let prefix = if is_testnet { "skrvt1" } else { "skrv1" };
         let b58_part = s
             .trim()
-            .strip_prefix("skrv1")
+            .strip_prefix(prefix)
             .ok_or(StealthError::InvalidAddress)?;
+        if b58_part.is_empty() || b58_part.len() > 2_300 {
+            return Err(StealthError::InvalidAddress);
+        }
         let bytes = bs58::decode(b58_part)
             .into_vec()
             .map_err(|_| StealthError::InvalidAddress)?;
@@ -245,6 +263,12 @@ impl StealthAddress {
             return Err(StealthError::InvalidAddress);
         }
         let kem_ek_bytes = body[..MLKEM1024_EK_LEN].to_vec();
+        let ek_arr: ml_kem::Key<MlKemEk<MlKem1024>> = kem_ek_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| StealthError::InvalidEncapsulationKey)?;
+        MlKemEk::<MlKem1024>::new(&ek_arr).map_err(|_| StealthError::InvalidEncapsulationKey)?;
+
         let mut sr_bytes = [0u8; ZkDigest::BYTES];
         sr_bytes.copy_from_slice(&body[MLKEM1024_EK_LEN..]);
         let spend_root_hash = ZkDigest::from_bytes(&sr_bytes);
@@ -294,6 +318,9 @@ impl StealthAddress {
         amount: u64,
         unlock_height: u64,
     ) -> Result<(StealthOutputData, NotePlaintext, ZkDigest), StealthError> {
+        if amount > EXACT_MAX_SUPPLY || unlock_height >= BFieldElement::P {
+            return Err(StealthError::InvalidNoteBounds);
+        }
         if self.kem_ek_bytes.len() != MLKEM1024_EK_LEN {
             return Err(StealthError::InvalidEncapsulationKey);
         }
@@ -305,12 +332,13 @@ impl StealthAddress {
             .map_err(|_| StealthError::InvalidEncapsulationKey)?;
         let mlkem_ek =
             MlKemEk::<MlKem1024>::new(&ek_arr).map_err(|_| StealthError::InvalidEncapsulationKey)?;
-        let (mlkem_ct, ss_mlkem) = mlkem_ek.encapsulate();
+        let (mlkem_ct, mut ss_mlkem) = mlkem_ek.encapsulate();
 
         let kem_ct = mlkem_ct.as_slice().to_vec();
         debug_assert_eq!(kem_ct.len(), MLKEM1024_CT_LEN);
 
         let derived = combine_kem_secrets(ss_mlkem.as_ref(), &kem_ct);
+        ss_mlkem.zeroize();
         let owner_pk = derive_one_time_owner_pk(&self.spend_root_hash, &derived.one_time_salt);
 
         let mut raw_rand = [0u8; 40];
@@ -395,21 +423,34 @@ pub struct StealthViewKeys {
 
 impl StealthViewKeys {
     pub fn encode(&self) -> String {
+        self.encode_for_network(false)
+    }
+
+    pub fn encode_for_network(&self, is_testnet: bool) -> String {
+        let prefix = if is_testnet { "skrvtview1" } else { "skrvview1" };
         let mut payload = Vec::with_capacity(64 + ZkDigest::BYTES + 8);
         payload.extend_from_slice(&self.mlkem_seed);
         payload.extend_from_slice(&self.spend_root_hash.to_bytes());
         let chk = address_checksum(&payload);
         payload.extend_from_slice(&chk);
-        let encoded = format!("skrvview1{}", bs58::encode(&payload).into_string());
+        let encoded = format!("{prefix}{}", bs58::encode(&payload).into_string());
         payload.zeroize();
         encoded
     }
 
     pub fn decode(s: &str) -> Result<Self, StealthError> {
+        Self::decode_for_network(s, false)
+    }
+
+    pub fn decode_for_network(s: &str, is_testnet: bool) -> Result<Self, StealthError> {
+        let prefix = if is_testnet { "skrvtview1" } else { "skrvview1" };
         let b58_part = s
             .trim()
-            .strip_prefix("skrvview1")
+            .strip_prefix(prefix)
             .ok_or(StealthError::InvalidViewKey)?;
+        if b58_part.is_empty() || b58_part.len() > 200 {
+            return Err(StealthError::InvalidViewKey);
+        }
         let mut bytes = bs58::decode(b58_part)
             .into_vec()
             .map_err(|_| StealthError::InvalidViewKey)?;
@@ -440,8 +481,10 @@ impl StealthViewKeys {
     }
 
     fn mlkem_dk(&self) -> MlKemDk<MlKem1024> {
-        let seed_arr: ml_kem::Seed = self.mlkem_seed.into();
-        MlKemDk::<MlKem1024>::from_seed(seed_arr)
+        let mut seed_arr: ml_kem::Seed = self.mlkem_seed.into();
+        let dk = MlKemDk::<MlKem1024>::from_seed(seed_arr);
+        seed_arr.zeroize();
+        dk
     }
 
     pub fn public_address(&self) -> StealthAddress {
@@ -561,8 +604,13 @@ impl StealthScanner {
             Err(_) => return Ok(None),
         };
 
-        // Verify sender did not substitute a reused `one_time_salt` or non-canonical randomness.
-        if note.one_time_salt != derived.one_time_salt || zk_to_digest(&note.randomness).is_none() {
+        // Verify canonical bounds (prevents Goldilocks mod-P amount/unlock_height spoofing),
+        // one_time_salt binding, and canonical randomness.
+        if note.amount > EXACT_MAX_SUPPLY
+            || note.unlock_height >= BFieldElement::P
+            || note.one_time_salt != derived.one_time_salt
+            || zk_to_digest(&note.randomness).is_none()
+        {
             return Ok(None);
         }
 
@@ -857,5 +905,81 @@ mod tests {
 
         let alice = StealthWalletKeys::from_master_seed(b"bench-alice-seed-material-32byt!");
         assert_ne!(fp, alice.public_address().fingerprint());
+
+        // Testnet vs mainnet address prefix separation
+        let t_enc = bob_addr.encode_for_network(true);
+        assert!(t_enc.starts_with("skrvt1"));
+        assert!(StealthAddress::decode(&t_enc).is_err());
+        assert_eq!(StealthAddress::decode_for_network(&t_enc, true).unwrap(), bob_addr);
+
+        // Reject out-of-bounds note amounts and mod-P unlock_height
+        assert!(matches!(
+            bob_addr.create_stealth_output(EXACT_MAX_SUPPLY + 1, 100),
+            Err(StealthError::InvalidNoteBounds)
+        ));
+        assert!(matches!(
+            bob_addr.create_stealth_output(100, BFieldElement::P),
+            Err(StealthError::InvalidNoteBounds)
+        ));
+
+        // Reject malformed ML-KEM-1024 public key coefficients (>= 3329) even with valid checksum
+        let bad_addr = StealthAddress {
+            kem_ek_bytes: vec![0xFF; MLKEM1024_EK_LEN],
+            spend_root_hash: bob_addr.spend_root_hash,
+        };
+        assert!(matches!(
+            StealthAddress::decode(&bad_addr.encode()),
+            Err(StealthError::InvalidEncapsulationKey)
+        ));
+
+        // Spoofed Goldilocks mod-P deposit (amount = P reduces to 0 in commitment) MUST be rejected by scanner
+        let ek_arr: ml_kem::Key<MlKemEk<MlKem1024>> =
+            bob_addr.kem_ek_bytes.as_slice().try_into().unwrap();
+        let mlkem_ek = MlKemEk::<MlKem1024>::new(&ek_arr).unwrap();
+        let (mlkem_ct, ss) = mlkem_ek.encapsulate();
+        let kem_ct = mlkem_ct.as_slice().to_vec();
+        let derived = combine_kem_secrets(ss.as_ref(), &kem_ct);
+        let owner_pk = derive_one_time_owner_pk(&bob_addr.spend_root_hash, &derived.one_time_salt);
+        let spoof_note = NotePlaintext {
+            amount: BFieldElement::P, // reduces mod P to 0!
+            randomness: bytes40_to_canonical_zk(&[3u8; 40]),
+            unlock_height: 50,
+            one_time_salt: derived.one_time_salt,
+        };
+        let commitment = spoof_note.commitment(&owner_pk);
+        let nonce_bytes = [0x11u8; 24];
+        let aad = note_aead_aad(&commitment, derived.view_tag, &kem_ct);
+        let ser = bincode::serde::encode_to_vec(&spoof_note, bincode::config::standard()).unwrap();
+        let mut padded = [0u8; NOTE_PLAINTEXT_PADDED_LEN];
+        padded[..2].copy_from_slice(&(ser.len() as u16).to_le_bytes());
+        padded[2..2 + ser.len()].copy_from_slice(&ser);
+        let inner_ct = Aes256GcmSiv::new_from_slice(&derived.k_aes256)
+            .unwrap()
+            .encrypt(
+                &AesNonce::from(derive_inner_aes_nonce(&nonce_bytes, &derived.aes_nonce_mask)),
+                Payload {
+                    msg: padded.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let enc_note = XChaCha20Poly1305::new_from_slice(&derived.k_xchacha20)
+            .unwrap()
+            .encrypt(
+                &XNonce::from(nonce_bytes),
+                Payload {
+                    msg: inner_ct.as_slice(),
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let spoof_out = StealthOutputData {
+            commitment,
+            view_tag: derived.view_tag,
+            kem_ciphertext: kem_ct,
+            aead_nonce: nonce_bytes,
+            encrypted_note: enc_note,
+        };
+        assert!(scanner.try_scan_output(&spoof_out).unwrap().is_none());
     }
 }
