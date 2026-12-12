@@ -1751,10 +1751,12 @@ mod tests {
         };
         let net = SkervNetwork::new(cfg).expect("TCP/Noise/Yamux swarm initializes cleanly");
         assert_ne!(net.local_peer_id().to_string(), "");
-        assert!(is_strict_loopback_tcp(&"/ip4/127.0.0.1/tcp/19471".parse().unwrap()));
-        assert!(!is_strict_loopback_tcp(&"/ip4/203.0.113.5/tcp/19471".parse().unwrap()));
-        assert!(!is_strict_loopback_tcp(&"/dns/example.com/tcp/19471".parse().unwrap()));
-        assert!(!is_strict_loopback_tcp(&"/ip4/127.0.0.1/udp/19471/quic-v1".parse().unwrap()));
+        assert!(is_strict_loopback_tcp(&"/ip4/127.0.0.1/tcp/19471".parse().unwrap(), false));
+        assert!(is_strict_loopback_tcp(&"/ip4/127.0.0.1/tcp/0".parse().unwrap(), true));
+        assert!(!is_strict_loopback_tcp(&"/ip4/127.0.0.1/tcp/0".parse().unwrap(), false));
+        assert!(!is_strict_loopback_tcp(&"/ip4/203.0.113.5/tcp/19471".parse().unwrap(), false));
+        assert!(!is_strict_loopback_tcp(&"/dns/example.com/tcp/19471".parse().unwrap(), false));
+        assert!(!is_strict_loopback_tcp(&"/ip4/127.0.0.1/udp/19471/quic-v1".parse().unwrap(), false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
